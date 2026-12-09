@@ -852,7 +852,19 @@ impl<W: Write> Server<W> {
         let Ok(snapshot) = self.snapshot(uri) else {
             return;
         };
-        let diagnostics = features::diagnostics::diagnostics(&snapshot);
+        // (A panic in one check must not take the server down, as in a request.)
+        let diagnostics = match catch_unwind(AssertUnwindSafe(|| {
+            features::diagnostics::diagnostics(&snapshot)
+        })) {
+            Ok(diagnostics) => diagnostics,
+            Err(panic) => {
+                let detail = crate::panic_message(panic);
+                eprintln!(
+                    "gsql-lsp: internal error computing the diagnostics of {uri}: {detail}"
+                );
+                Vec::new()
+            }
+        };
         let Some(open) = self.documents.get_mut(uri) else {
             return;
         };

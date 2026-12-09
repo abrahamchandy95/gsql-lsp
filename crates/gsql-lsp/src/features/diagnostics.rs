@@ -1234,10 +1234,13 @@ fn trailing_comma(
         // (`ORDER BY a, LIMIT 3` is noticed at `3`).
         let candidates = [
             at,
+            // (The space may take several bytes: U+00A0, U+3000.)
             source[..at]
                 .trim_end()
-                .rfind(|c: char| c.is_whitespace())
-                .map_or(0, |i| i + 1),
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_whitespace())
+                .map_or(0, |(i, c)| i + c.len_utf8()),
         ];
         candidates.into_iter().find_map(|from| {
             let before = source[..from].trim_end();
@@ -3394,6 +3397,16 @@ mod tests {
                 ["Syntax error: remove the trailing `,`"],
                 "{comment:?}: {found:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_space_of_several_bytes_before_an_error_is_no_trouble() {
+        for space in ["\u{a0}", "\u{3000}", "\u{2028}"] {
+            let text = format!(
+                "CREATE QUERY q() FOR GRAPH g {{\n  INT x ={space}2;\n  )\n}}\n"
+            );
+            assert!(!messages(&text).is_empty(), "{space:?}");
         }
     }
 

@@ -101,6 +101,26 @@ enum Context {
     Type,
     Statement,
     DmlStatement,
+    /// A statement start in a branch of an open block (of an ACCUM clause if
+    /// `dml`); `ends` continue or close the block there (ELSE and END in an IF
+    /// branch), ranked high after a statement of the branch (`after_statement`)
+    /// and low at its start.
+    BranchStatement {
+        dml: bool,
+        ends: Vec<&'static str>,
+        after_statement: bool,
+    },
+    /// After a complete operand of a block header or CASE result, or a whole
+    /// statement of an ACCUM branch: the keywords that may follow (THEN after an
+    /// IF condition, DO after a FOREACH collection, END after the last result of
+    /// a CASE), or an operator.
+    AfterOperand(Vec<&'static str>),
+    /// An expression in an open block or in brackets of an ACCUM clause, where
+    /// the keywords may also start (WHEN after CASE). No clause of the SELECT
+    /// fits before it ends.
+    BlockExpression(Vec<&'static str>),
+    /// The exceptions declared in the query.
+    Exceptions,
     TopLevel,
     LoadingStatement,
     SchemaChangeStatement,
@@ -128,6 +148,8 @@ enum MemberOf {
     VertexTypeName,
     /// A value whose type is not tracked and that is not a vertex: nothing to offer.
     Nothing,
+    /// `RANGE[a, b].`: its STEP.
+    Range,
 }
 
 pub fn completion(
@@ -136,6 +158,9 @@ pub fn completion(
     snippets: bool,
 ) -> CompletionList {
     let offset = snapshot.offset(position);
+    let text = snapshot.source.code_text();
+    let word_start = word_start(text, offset);
+    let typed = &text[word_start..offset];
     let mut builder = Builder {
         snapshot,
         offset,
@@ -144,9 +169,9 @@ pub fn completion(
         seen: HashSet::new(),
         replace: None,
         clauses_listed: false,
+        lower_case: typed.bytes().any(|b| b.is_ascii_lowercase())
+            && !typed.bytes().any(|b| b.is_ascii_uppercase()),
     };
-    let text = snapshot.source.code_text();
-    let word_start = word_start(text, offset);
     // Names inside the strings of a loading job (the string may not be closed yet).
     if let Some(context) = job_string(text, word_start) {
         builder.fill(&context);
@@ -238,16 +263,24 @@ fn code_only(text: &str, end: usize) -> (String, bool) {
 }
 
 /// Whether `offset` is inside a `/* .. */` comment, closed or not (found from the
-/// text: strings and line comments are skipped).
+/// text: strings, which may span lines, and line comments are skipped).
 fn in_open_block_comment(text: &str, offset: usize) -> bool {
-    let bytes = text.as_bytes();
+    let code = &text[..offset];
     let mut index = 0;
-    while index < offset {
-        match noncode_end(bytes, index, offset) {
+    while index < code.len() {
+        match literal_end(code, index) {
             // An unclosed comment runs to `offset`.
-            Some((_, true)) => return true,
-            Some((stop, false)) => index = stop,
-            None => index = next_noncode_start(bytes, index + 1, offset),
+            Some(_)
+                if code[index..].starts_with("/*")
+                    && !code[index + 2..].contains("*/") =>
+            {
+                return true;
+            }
+            Some(end) => index = end,
+            None => {
+                index =
+                    next_noncode_start(code.as_bytes(), index + 1, offset);
+            }
         }
     }
     false
@@ -470,10 +503,11 @@ fn enclosing_type_angle(text: &str, offset: usize) -> Option<String> {
                 let word = previous_tokens(text, index, 1)
                     .into_iter()
                     .next()?;
+                // (`@@countAccum < 5` and `totalAccum < 5` compare.)
                 let is_type = matches!(
                     word.as_str(),
                     "TUPLE" | "SET" | "BAG" | "LIST" | "MAP"
-                ) || word.ends_with("ACCUM");
+                ) || builtins::accumulator(&word).is_some();
                 return is_type.then_some(word);
             }
             b'<' => depth -= 1,
@@ -484,11 +518,15 @@ fn enclosing_type_angle(text: &str, offset: usize) -> Option<String> {
     None
 }
 
-/// Whether `offset` is inside the braces of a query whose closing brace has
-/// not come yet (found from the text: strings and comments are skipped).
-fn in_unclosed_query_body(text: &str, offset: usize) -> bool {
-    query_header_before(text, offset)
-        .is_some_and(|header| braces_open(text, header, offset))
+/// Whether `offset` is inside the braces of the query whose header starts at
+/// `header` (see `query_header_before`) and whose closing brace has not come
+/// yet (found from the text: strings and comments are skipped).
+fn in_unclosed_query_body(
+    text: &str,
+    header: Option<usize>,
+    offset: usize,
+) -> bool {
+    header.is_some_and(|header| braces_open(text, header, offset))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -525,14 +563,16 @@ fn unclosed_job_body(text: &str, offset: usize) -> Option<(usize, JobKind)> {
     best.filter(|&(index, _)| braces_open(text, index, offset))
 }
 
-/// The kind of the job whose body is around `offset`, even an unfinished one.
+/// The kind of the job whose body is around `offset`, even an unfinished one;
+/// `query` is where the last query header before `offset` starts (see
+/// `query_header_before`).
 fn job_around(
     text: &str,
     ancestors: &[Node],
     offset: usize,
+    query: Option<usize>,
 ) -> Option<JobKind> {
     // A query after a job is not in it, even if error recovery puts it in the job.
-    let query = query_header_before(text, offset);
     let current =
         |start: usize| start < offset && query.is_none_or(|q| start >= q);
     let inside = |kind: &str| {
@@ -770,16 +810,17 @@ fn detect(
 ) -> Context {
     let text = snapshot.source.code_text();
     let analysis = snapshot.analysis;
+    let header = query_header_before(text, offset);
     // (A syntax error can swallow the whole query, and with it its scope.)
     let in_query = analysis.query_scope_at(offset).is_some()
-        || in_unclosed_query_body(text, offset);
+        || in_unclosed_query_body(text, header, offset);
     let ancestors = ancestors_at(snapshot, offset);
     let inside = |kind: &str| {
         ancestors
             .iter()
             .any(|n| n.kind() == kind && n.start_byte() < offset)
     };
-    let job = job_around(text, &ancestors, offset);
+    let job = job_around(text, &ancestors, offset, header);
     let in_job = job == Some(JobKind::Loading);
     let in_schema_change = job == Some(JobKind::SchemaChange);
 
@@ -838,7 +879,7 @@ fn detect(
             "SET" | "BAG" | "LIST" | "MAP" | "FILE" => {
                 return Context::Type;
             }
-            word if word.ends_with("ACCUM") => {
+            word if builtins::accumulator(word).is_some() => {
                 return Context::Type;
             }
             _ => {}
@@ -939,6 +980,13 @@ fn detect(
         return Context::LoadSource;
     }
     if t(0) == ":" || t(0) == "AS" {
+        // (Except the collection of `FOREACH x : collection`.)
+        if t(0) == ":"
+            && in_query
+            && let Some(context) = block_context(snapshot, word_start, header)
+        {
+            return context;
+        }
         return Context::Nothing;
     }
     if (t(0) == "USING" || t(0) == ",")
@@ -953,9 +1001,12 @@ fn detect(
         return edge_step(snapshot, text, offset, word_start)
             .unwrap_or(Context::EdgeType);
     }
-    if in_query && (t(0) == "-" || t(0) == "->") && t(1) == ")" {
-        return edge_target(snapshot, text, word_start)
-            .unwrap_or(Context::VertexSource);
+    if in_query
+        && (t(0) == "-" || t(0) == "->")
+        && t(1) == ")"
+        && let Some(context) = edge_target(snapshot, text, word_start)
+    {
+        return context;
     }
     if in_job && t(0) == "FROM" {
         return Context::LoadSource;
@@ -1003,9 +1054,51 @@ fn detect(
     }
     if in_query {
         let in_dml = inside("accum_clause") || inside("post_accum_clause");
-        if t(0) == "ACCUM" || t(0) == "POST_ACCUM" || (in_dml && t(0) == ",")
+        // (A member such as `t.raise` names no keyword.)
+        let word = |i: usize| if t(i + 1) == "." { "" } else { t(i) };
+        // `SAMPLE size [%] EDGE | TARGET [PINNED] WHEN condition`, the size a
+        // name or a number (the tokens of `0.5` are `5`, `.` and `0`): whether
+        // the size ends at token `i`.
+        let sample = |i: usize| {
+            let size = i + usize::from(t(i) == "%");
+            t(size + if t(size + 1) == "." { 3 } else { 1 }) == "SAMPLE"
+        };
+        if word(0) == "PINNED" {
+            return Context::Keywords(vec!["WHEN"]);
+        }
+        if matches!(t(0), "EDGE" | "TARGET") && sample(1) {
+            return Context::Keywords(vec!["WHEN", "PINNED"]);
+        }
+        if (t(0) == "%" || ends_operand(t(0))) && sample(0) {
+            return Context::Keywords(vec!["EDGE", "TARGET"]);
+        }
+        if word(0) == "RAISE" {
+            return Context::Exceptions;
+        }
+        // Statements that have no node until they are whole: `INSERT INTO
+        // Person (..) VALUES (..)` and `UPDATE s FROM S:s SET ..`.
+        if after_insert_target(text, word_start) {
+            return Context::Keywords(vec!["VALUES"]);
+        }
+        if ends_operand(t(0))
+            && let Some(word) =
+                update_keyword(&statement_tokens(text, word_start))
         {
+            return Context::Keywords(vec![word]);
+        }
+        if let Some(context) = block_context(snapshot, word_start, header) {
+            return context;
+        }
+        // (A comma in brackets separates arguments.)
+        let dml_comma = in_dml
+            && t(0) == ","
+            && enclosing_parenthesis(text, word_start).is_none();
+        if t(0) == "ACCUM" || t(0) == "POST_ACCUM" || dml_comma {
             return Context::DmlStatement;
+        }
+        // An exception declaration names a new exception.
+        if word(0) == "EXCEPTION" {
+            return Context::Nothing;
         }
         if after_statement_end {
             return if in_dml {
@@ -1019,6 +1112,12 @@ fn detect(
                 delete_statement_keywords(snapshot, text, word_start)
         {
             return Context::Keywords(words);
+        }
+        if ends_operand(t(0))
+            && let Some(words) =
+                select_list_keywords(&statement_tokens(text, word_start))
+        {
+            return Context::AfterOperand(words);
         }
         if ends_operand(t(0))
             && let Some(stage) = select_stage(snapshot, text, word_start)
@@ -1246,7 +1345,8 @@ const OPEN_WORDS: &[&str] = &[
 /// Whether a token (see `previous_tokens`) may end a complete operand.
 fn ends_operand(token: &str) -> bool {
     match token {
-        ")" | "]" | "\"\"" => true,
+        // (`v.@score'` is the value before the ACCUM.)
+        ")" | "]" | "\"\"" | "'" => true,
         "" => false,
         word => {
             word.chars()
@@ -1319,6 +1419,693 @@ fn delete_statement_keywords(
         c.kind() == "from_clause" && c.end_byte() <= word_start
     });
     from_last.then(|| vec!["WHERE"])
+}
+
+/// Where the bracket opens that a `close` right after `s` closes.
+fn opening_bracket(s: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0;
+    s.char_indices().rev().find_map(|(i, c)| {
+        if c == close {
+            depth += 1;
+        } else if c == open {
+            if depth == 0 {
+                return Some(i);
+            }
+            depth -= 1;
+        }
+        None
+    })
+}
+
+/// The tokens before `word_start` (see `previous_tokens`, last first) back to
+/// the start of their statement, at most 40: enough for the head of an UPDATE
+/// or a SELECT list. A member (`t.update`) is blanked, as it is no keyword.
+fn statement_tokens(text: &str, word_start: usize) -> Vec<String> {
+    let mut tokens = previous_tokens(text, word_start, 40);
+    if let Some(end) = tokens
+        .iter()
+        .position(|t| matches!(t.as_str(), ";" | "{" | "}"))
+    {
+        tokens.truncate(end);
+    }
+    for i in 1..tokens.len() {
+        if tokens[i] == "." {
+            tokens[i - 1].clear();
+        }
+    }
+    tokens
+}
+
+/// Whether the cursor follows the target of an `INSERT INTO [VERTEX | EDGE]
+/// name [(columns)]`, where VALUES comes next.
+fn after_insert_target(text: &str, word_start: usize) -> bool {
+    let mut s = text[..word_start].trim_end();
+    if let Some(columns) = s.strip_suffix(')') {
+        let Some(open) = opening_bracket(columns, '(', ')') else {
+            return false;
+        };
+        s = columns[..open].trim_end();
+    }
+    let target = trailing_word(s);
+    if target.is_empty()
+        || ["VERTEX", "EDGE", "INTO"]
+            .iter()
+            .any(|w| target.eq_ignore_ascii_case(w))
+    {
+        return false;
+    }
+    let mut rest = s[..s.len() - target.len()].trim_end();
+    let kind = trailing_word(rest);
+    if kind.eq_ignore_ascii_case("VERTEX")
+        || kind.eq_ignore_ascii_case("EDGE")
+    {
+        rest = rest[..rest.len() - kind.len()].trim_end();
+    }
+    let into = trailing_word(rest);
+    into.eq_ignore_ascii_case("INTO")
+        && trailing_word(&rest[..rest.len() - into.len()])
+            .eq_ignore_ascii_case("INSERT")
+}
+
+/// The keyword after the alias (FROM) or the FROM pattern (SET) of an `UPDATE s
+/// FROM S:s SET ..` that has no SET yet, and so no statement node; `tokens` are
+/// those of the statement before the cursor (see `statement_tokens`).
+fn update_keyword(tokens: &[String]) -> Option<&'static str> {
+    let update = tokens.iter().position(|t| t == "UPDATE")?;
+    let head = &tokens[..update];
+    if head.iter().any(|t| t == "SET") {
+        None
+    } else if head.iter().any(|t| t == "FROM") {
+        Some("SET")
+    } else {
+        (update == 1).then_some("FROM")
+    }
+}
+
+/// The keywords after a result of the list of a SELECT that has no FROM yet:
+/// FROM, INTO unless written, and AS unless the result is named already.
+/// Without FROM a SELECT has no statement node, so the tokens of the statement
+/// before the cursor decide (see `statement_tokens`).
+fn select_list_keywords(tokens: &[String]) -> Option<Vec<&'static str>> {
+    let select = tokens.iter().position(|t| t == "SELECT")?;
+    let list = &tokens[..select];
+    if list.iter().any(|t| t == "FROM") {
+        return None;
+    }
+    let mut words = vec!["FROM"];
+    if !list.iter().any(|t| t == "INTO") {
+        words.push("INTO");
+        if tokens.get(1).is_none_or(|t| t != "AS") {
+            words.push("AS");
+        }
+    }
+    Some(words)
+}
+
+/// A statement or expression with a header and branches, as completion follows it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BlockKind {
+    If,
+    Case,
+    While,
+    Foreach,
+    Try,
+}
+
+/// The part of a block being written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BlockPart {
+    /// The condition of IF, ELSE IF, WHEN or WHILE.
+    Condition,
+    /// The LIMIT of a WHILE.
+    Limit,
+    /// The variables of a FOREACH.
+    Variables,
+    /// The collection of a FOREACH, after IN.
+    Collection,
+    /// After CASE, before the first WHEN: the value the WHENs compare, if any.
+    Value,
+    /// The branch after THEN or DO, or the statements after TRY.
+    Body,
+    /// The branch after ELSE.
+    Else,
+    /// After EXCEPTION, before the WHEN of the first handler.
+    Handlers,
+    /// The exception after WHEN in a TRY.
+    Exception,
+    /// The branch of an exception handler.
+    Handler,
+}
+
+/// How the branches of a block are written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BlockStyle {
+    /// Statements that end in `;`, as in a query body.
+    Statements,
+    /// Statements separated by commas: ACCUM, POST-ACCUM and the SET of UPDATE.
+    Dml,
+    /// A CASE expression: an expression per branch.
+    Expression,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Block {
+    kind: BlockKind,
+    part: BlockPart,
+    style: BlockStyle,
+    /// How many brackets are open around the block.
+    depth: usize,
+    /// The ELSE IF clauses of an IF written on the line of their ELSE. GSQL
+    /// also reads each as a nested IF, whose END may follow the IF's.
+    else_ifs: usize,
+    /// A BETWEEN of the part waits for its AND.
+    between: bool,
+    /// An INTERVAL of the part waits for its unit.
+    interval: bool,
+    /// The token where the statement being written in a branch starts.
+    start: usize,
+}
+
+impl Block {
+    /// Whether the part is a branch: statements, or a result of a CASE expression.
+    fn in_branch(&self) -> bool {
+        matches!(
+            self.part,
+            BlockPart::Body | BlockPart::Else | BlockPart::Handler
+        )
+    }
+
+    /// The keywords that may follow the part: those that end a header, or those
+    /// that continue or close the block after a branch.
+    fn next_keywords(&self) -> &'static [&'static str] {
+        use BlockKind::*;
+        use BlockPart::*;
+        match (self.kind, self.part) {
+            (If | Case, Condition) | (Try, Exception) => &["THEN"],
+            (While, Condition) => &["DO", "LIMIT"],
+            (While, Limit) | (Foreach, Collection) => &["DO"],
+            (Foreach, Variables) => &["IN"],
+            (Case, Value) | (Try, Handlers) => &["WHEN"],
+            (If, Body) => &["ELSE", "END"],
+            (Case, Body) | (Try, Handler) => &["WHEN", "ELSE", "END"],
+            (Try, Body) => &["EXCEPTION"],
+            (_, Body | Else) => &["END"],
+            _ => &[],
+        }
+    }
+}
+
+/// The tokens of `code` with their offsets: words (with any `@` or `$` prefix),
+/// `""` for a string, any other character on its own. Comments are skipped.
+fn tokens_of(code: &str) -> Vec<(usize, &str)> {
+    let bytes = code.as_bytes();
+    let is_token_byte =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'$');
+    let mut tokens = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        if bytes[at].is_ascii_whitespace() {
+            at += 1;
+        } else if let Some(end) = literal_end(code, at) {
+            if bytes[at] == b'"' {
+                tokens.push((start, "\"\""));
+            }
+            at = end;
+        } else if is_token_byte(bytes[at]) {
+            while at < bytes.len() && is_token_byte(bytes[at]) {
+                at += 1;
+            }
+            tokens.push((start, &code[start..at]));
+        } else {
+            at += code[at..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            tokens.push((start, &code[start..at]));
+        }
+    }
+    tokens
+}
+
+/// Where the comment or string that starts at `at` in `code` ends: after it,
+/// at the end of its line (a line comment, or a string that `code` does not
+/// close), or at the end of `code` (a block comment it does not close). None
+/// if neither starts there.
+fn literal_end(code: &str, at: usize) -> Option<usize> {
+    let rest = &code[at..];
+    if rest.starts_with('"') {
+        Some(string_end(code, at))
+    } else if rest.starts_with("//") || rest.starts_with('#') {
+        Some(line_end(code, at))
+    } else {
+        rest.strip_prefix("/*").map(|comment| {
+            comment
+                .find("*/")
+                .map_or(code.len(), |n| at + n + 4)
+        })
+    }
+}
+
+/// The end of the line that `at` is on in `code`.
+fn line_end(code: &str, at: usize) -> usize {
+    code[at..]
+        .find(['\n', '\r'])
+        .map_or(code.len(), |n| at + n)
+}
+
+/// Where the string that opens at `start` ends: after its closing quote, which
+/// may be on a later line (as the grammar reads it), or at the end of its line
+/// when `code` does not close it.
+fn string_end(code: &str, start: usize) -> usize {
+    if code[start..].starts_with("\"\"\"") {
+        return code[start + 3..]
+            .find("\"\"\"")
+            .map_or_else(|| line_end(code, start), |n| start + n + 6);
+    }
+    let bytes = code.as_bytes();
+    let mut at = start + 1;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b'"' => return at + 1,
+            _ => at += 1,
+        }
+    }
+    line_end(code, start)
+}
+
+/// Whether the tokens of a statement of an ACCUM clause make a whole statement:
+/// an assignment with its value (`operand`: the token before the cursor ends
+/// one), a call or another statement that ends in `)`, a block that ended,
+/// `RAISE e`, a declaration without a value, BREAK or CONTINUE.
+fn dml_statement_complete(tokens: &[(usize, &str)], operand: bool) -> bool {
+    match tokens {
+        [] => false,
+        // (`INSERT INTO E (FROM, TO)` still needs its VALUES.)
+        [(_, "INSERT"), ..] => {
+            tokens.iter().any(|&(_, t)| t == "VALUES")
+                && tokens.last().is_some_and(|&(_, t)| t == ")")
+        }
+        [(_, "BREAK" | "CONTINUE")] | [.., (_, ")" | "END")] => true,
+        [(_, "RAISE"), _] => true,
+        [(_, kind), _] if BASE_TYPES.contains(kind) => true,
+        _ => operand && tokens.iter().any(|&(_, t)| t == "="),
+    }
+}
+
+/// What completion offers at `word_start` in a query body where the blocks
+/// open there decide it: the keyword that ends a header (THEN after an IF
+/// condition), those that continue or close a branch (ELSE and END after a
+/// statement of an IF branch), and the statements of ACCUM, POST-ACCUM and
+/// UPDATE SET clauses. The body of the query whose header starts at `header`
+/// (see `query_header_before`) is followed through its text up to the cursor,
+/// so unfinished code counts.
+fn block_context(
+    snapshot: &Snapshot,
+    word_start: usize,
+    header: Option<usize>,
+) -> Option<Context> {
+    use BlockKind::*;
+    use BlockPart::*;
+    let header = header?;
+    let code = snapshot.text()[header..word_start].to_ascii_uppercase();
+    let tokens = tokens_of(&code);
+    let open = tokens.iter().position(|&(_, t)| t == "{")?;
+    // An openCypher body has no GSQL blocks.
+    if tokens[..open]
+        .iter()
+        .any(|&(_, t)| t == "OPENCYPHER")
+    {
+        return None;
+    }
+    let tokens = &tokens[open + 1..];
+    let same_line =
+        |from: usize, to: usize| !code[from..to].contains(['\n', '\r']);
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut depth = 0;
+    // The depth of the ACCUM, POST-ACCUM or SET clause being read, whether it
+    // is a SET, and the token where the statement written in it starts.
+    let mut dml: Option<usize> = None;
+    let mut set_clause = false;
+    let mut clause_start = 0;
+    // Whether a statement starts at the next token.
+    let mut statement = true;
+    // How many more ENDs may close nested IFs of an ELSE IF chain, and where the
+    // last END is.
+    let mut nested_ends = (0, 0);
+    // How many blocks are open after an END taken as a nested IF's, which GSQL
+    // may also read as the END of the block around that IF.
+    let mut ambiguous: Option<usize> = None;
+    for (i, &(at, token)) in tokens.iter().enumerate() {
+        let (previous_at, previous) =
+            if i == 0 { (0, ";") } else { tokens[i - 1] };
+        let top = blocks
+            .last()
+            .copied()
+            .filter(|b| b.depth == depth);
+        let is = |kind: BlockKind, parts: &[BlockPart]| {
+            top.is_some_and(|b| b.kind == kind && parts.contains(&b.part))
+        };
+        let starts = std::mem::replace(&mut statement, false);
+        let nested = std::mem::take(&mut nested_ends);
+        // An IF, WHILE or FOREACH where no ACCUM statement can start follows a
+        // SELECT that is missing its `;`.
+        if matches!(token, "IF" | "WHILE" | "FOREACH")
+            && previous != "."
+            && !starts
+            && dml == Some(depth)
+            && blocks
+                .last()
+                .is_none_or(|b| b.style != BlockStyle::Dml)
+        {
+            dml = None;
+        }
+        let style = if dml.is_some() {
+            BlockStyle::Dml
+        } else {
+            BlockStyle::Statements
+        };
+        // The part the innermost block moves on to, or a block that starts.
+        let mut next = None;
+        let mut start = None;
+        match token {
+            "(" | "[" | "{" => depth += 1,
+            // The `}` of the body: the cursor is after it.
+            "}" if depth == 0 => return None,
+            ")" | "]" | "}" => {
+                depth = depth.saturating_sub(1);
+                // A block that started inside the brackets ends with them.
+                while blocks
+                    .last()
+                    .is_some_and(|b| b.depth > depth)
+                {
+                    blocks.pop();
+                }
+                dml = dml.filter(|&d| d <= depth);
+                // The statements of `POST-ACCUM (t)` start after its alias.
+                statement = i >= 3
+                    && matches!(tokens[i - 3].1, "ACCUM" | "POST_ACCUM")
+                    && tokens[i - 2].1 == "(";
+                if statement {
+                    clause_start = i + 1;
+                }
+            }
+            ";" => {
+                // (`END; END` may close a nested IF too, but in an ACCUM clause
+                // the `;` ends the SELECT.)
+                if dml.is_none() {
+                    nested_ends = nested;
+                }
+                // A statement ends: so do the expressions and ACCUM clauses in
+                // it. A header that never got to its THEN or DO goes on as its
+                // branch, as the diagnostics read it.
+                while let Some(block) = blocks.last_mut() {
+                    match (block.style, block.part) {
+                        (
+                            BlockStyle::Statements,
+                            Condition | Limit | Collection,
+                        ) => {
+                            block.part = Body;
+                            break;
+                        }
+                        (BlockStyle::Statements, _) if block.in_branch() => {
+                            break;
+                        }
+                        _ => {
+                            blocks.pop();
+                        }
+                    }
+                }
+                depth = blocks.last().map_or(0, |b| b.depth);
+                dml = None;
+                ambiguous = None;
+                statement = true;
+            }
+            "," => {
+                statement = dml == Some(depth);
+                if statement {
+                    clause_start = i + 1;
+                    if let Some(block) = blocks
+                        .last_mut()
+                        .filter(|b| b.depth == depth)
+                    {
+                        block.start = i + 1;
+                    }
+                }
+            }
+            // A member (`x.end`), not a keyword.
+            _ if previous == "." => {}
+            // `ELSE IF` on one line continues the IF. On two, the ELSE branch
+            // may as well be a nested IF, which leaves the IF open.
+            "IF" if previous == "ELSE"
+                && is(If, &[Else])
+                && same_line(previous_at, at) =>
+            {
+                next = Some(Condition);
+            }
+            "IF" => start = Some((If, Condition, style)),
+            "WHILE" => start = Some((While, Condition, style)),
+            "FOREACH" => start = Some((Foreach, Variables, style)),
+            "TRY" => start = Some((Try, Body, BlockStyle::Statements)),
+            "CASE" => {
+                let style = if starts {
+                    style
+                } else {
+                    BlockStyle::Expression
+                };
+                start = Some((Case, Value, style));
+            }
+            "THEN" if is(If, &[Condition]) || is(Case, &[Condition]) => {
+                next = Some(Body);
+            }
+            "THEN" if is(Try, &[Exception]) => next = Some(Handler),
+            "DO" if is(While, &[Condition, Limit])
+                || is(Foreach, &[Collection]) =>
+            {
+                next = Some(Body);
+            }
+            "LIMIT" if is(While, &[Condition]) => next = Some(Limit),
+            "IN" | ":" if is(Foreach, &[Variables]) => {
+                next = Some(Collection);
+            }
+            // (The WHEN of `SAMPLE n EDGE WHEN` is the SELECT's.)
+            "WHEN" if matches!(previous, "EDGE" | "TARGET" | "PINNED") => {}
+            "WHEN" if is(Case, &[Value, Body]) => next = Some(Condition),
+            "WHEN" if is(Try, &[Handlers, Handler]) => next = Some(Exception),
+            "ELSE"
+                if is(If, &[Body])
+                    || is(Case, &[Body])
+                    || is(Try, &[Handler]) =>
+            {
+                next = Some(Else);
+            }
+            "EXCEPTION" if is(Try, &[Body]) => next = Some(Handlers),
+            // The END of a nested IF of an ELSE IF chain, on the line of the
+            // chain's END.
+            "END" if nested.0 > 0 && same_line(nested.1, at) => {
+                nested_ends = (nested.0 - 1, at);
+                if top.is_some() {
+                    ambiguous = Some(blocks.len());
+                }
+            }
+            "END" if top.is_some() => {
+                if let Some(block) = blocks.pop()
+                    && block.else_ifs > 0
+                {
+                    nested_ends = (block.else_ifs, at);
+                }
+            }
+            "BETWEEN" | "AND" => {
+                if let Some(block) = blocks
+                    .last_mut()
+                    .filter(|b| b.depth == depth)
+                {
+                    block.between = token == "BETWEEN";
+                }
+            }
+            "INTERVAL" | "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE"
+            | "SECOND" => {
+                if let Some(block) = blocks
+                    .last_mut()
+                    .filter(|b| b.depth == depth)
+                {
+                    block.interval = token == "INTERVAL";
+                }
+            }
+            "ACCUM" | "POST_ACCUM" => {
+                dml = Some(depth);
+                set_clause = false;
+                clause_start = i + 1;
+                statement = true;
+            }
+            // `SET<INT>` is a type; the SET of an UPDATE starts its statements.
+            "SET"
+                if tokens
+                    .get(i + 1)
+                    .is_none_or(|&(_, n)| n != "<") =>
+            {
+                dml = Some(depth);
+                set_clause = true;
+                clause_start = i + 1;
+                statement = true;
+            }
+            // The clauses after ACCUM and POST-ACCUM.
+            "HAVING" | "ORDER" | "GROUP" | "LIMIT" | "WHERE"
+                if blocks
+                    .last()
+                    .is_none_or(|b| b.style != BlockStyle::Dml) =>
+            {
+                dml = None;
+            }
+            _ => {}
+        }
+        if let Some(part) = next
+            && let Some(block) = blocks.last_mut()
+        {
+            if block.part == Else && part == Condition {
+                block.else_ifs += 1;
+            }
+            block.part = part;
+            block.between = false;
+            block.interval = false;
+            block.start = i + 1;
+            // A branch starts with a statement, except in a CASE expression.
+            statement =
+                block.in_branch() && block.style != BlockStyle::Expression;
+        }
+        if let Some((kind, part, style)) = start {
+            blocks.push(Block {
+                kind,
+                part,
+                style,
+                depth,
+                else_ifs: 0,
+                between: false,
+                interval: false,
+                start: i + 1,
+            });
+            statement = kind == Try;
+        }
+        if ambiguous.is_some_and(|open| blocks.len() < open) {
+            ambiguous = None;
+        }
+    }
+    let block = blocks
+        .last()
+        .copied()
+        .filter(|b| b.depth == depth);
+    let last = tokens.last().map_or(";", |&(_, t)| t);
+    let before_last = tokens
+        .len()
+        .checked_sub(2)
+        .map_or("", |i| tokens[i].1);
+    // GSQL may take an END for each nested IF of the ELSE IF chain that just
+    // ended (`.. END END;`) on its line: right after its END, and after the `;`.
+    let nested_end =
+        nested_ends.0 > 0 && !code[nested_ends.1..].contains(['\n', '\r']);
+    if nested_end && last == "END" && dml.is_none() {
+        return Some(Context::Keywords(vec!["END"]));
+    }
+    if statement {
+        return match block {
+            Some(b) if b.in_branch() && b.style == BlockStyle::Dml => {
+                Some(if last == "," {
+                    Context::DmlStatement
+                } else {
+                    Context::BranchStatement {
+                        dml: true,
+                        ends: b.next_keywords().to_vec(),
+                        after_statement: false,
+                    }
+                })
+            }
+            _ if dml == Some(depth) => Some(Context::DmlStatement),
+            Some(b) if b.in_branch() => {
+                let mut ends = b.next_keywords().to_vec();
+                if nested_end && !ends.contains(&"END") {
+                    ends.push("END");
+                }
+                Some(Context::BranchStatement {
+                    dml: false,
+                    ends,
+                    after_statement: last == ";",
+                })
+            }
+            _ if nested_end => Some(Context::BranchStatement {
+                dml: false,
+                ends: vec!["END"],
+                after_statement: true,
+            }),
+            _ => None,
+        };
+    }
+    // A member (`s.interval`), a word that is only a keyword elsewhere (WHERE,
+    // BY, PER, DISTINCT and ON may name variables) and a set `{..}` end an
+    // operand; after ESCAPE, RANGE or INTERVAL it goes on.
+    let operand = before_last == "."
+        || matches!(last, "}" | "WHERE" | "BY" | "PER" | "DISTINCT" | "ON")
+        || (ends_operand(last)
+            && !matches!(last, "ESCAPE" | "RANGE" | "INTERVAL"));
+    if block.is_none() && dml.is_some() {
+        // In brackets in an ACCUM clause, an expression goes on before any
+        // clause.
+        if dml.is_some_and(|d| d < depth) {
+            return Some(Context::BlockExpression(Vec::new()));
+        }
+        // After a whole statement of the SET of an UPDATE, its WHERE.
+        if set_clause
+            && dml_statement_complete(&tokens[clause_start..], operand)
+        {
+            return Some(Context::AfterOperand(vec!["WHERE"]));
+        }
+    }
+    let block = block?;
+    // (Any other `:` names an alias.)
+    if last == ":" && (block.kind, block.part) != (Foreach, Collection) {
+        return None;
+    }
+    let complete = operand && !block.between && !block.interval;
+    let mut next = block.next_keywords().to_vec();
+    // `x LIKE "a%" ESCAPE "\"`.
+    if complete && before_last == "LIKE" {
+        next.push("ESCAPE");
+    }
+    Some(match (block.part, block.style) {
+        // Nothing but WHEN follows the EXCEPTION of a TRY, THEN the exception
+        // of a handler, IN the variables of a FOREACH.
+        (Handlers, _) => Context::Keywords(next),
+        (Exception, _) if last == "WHEN" => Context::Exceptions,
+        // (A new name.)
+        (Variables, _) if last == "FOREACH" => Context::Nothing,
+        (Variables | Exception, _) if complete => Context::Keywords(next),
+        (Variables | Exception, _) => return None,
+        // `CASE WHEN`, or the value that the WHENs compare.
+        (Value, _) if last == "CASE" => Context::BlockExpression(next),
+        // A statement of a query body ends with `;` before anything follows it.
+        (Body | Else | Handler, BlockStyle::Statements) => return None,
+        (Body | Else | Handler, BlockStyle::Dml) => {
+            if !dml_statement_complete(&tokens[block.start..], complete) {
+                return Some(Context::BlockExpression(Vec::new()));
+            }
+            // GSQL may also read the last END as this block's: then what
+            // follows the clause fits too.
+            if ambiguous == Some(blocks.len()) {
+                if set_clause {
+                    next.push("WHERE");
+                } else {
+                    let text = snapshot.source.code_text();
+                    next.extend(clauses_after(
+                        3,
+                        declares_syntax_v1(text, word_start),
+                    ));
+                }
+            }
+            Context::AfterOperand(next)
+        }
+        _ if complete => Context::AfterOperand(next),
+        _ => Context::BlockExpression(Vec::new()),
+    })
 }
 
 /// The clause keywords that may still follow `stage` (GROUP BY only in SYNTAX v2).
@@ -1471,7 +2258,9 @@ fn edge_step(
     })
 }
 
-/// The vertex slot after `-(Edge)-`: the types on the far end of the named edges.
+/// The vertex slot after `-(Edge)-`: the types on the far end of the named edges
+/// (any vertex source when they are unknown). None when the `)` closes a call or
+/// a group of an expression (`f(x) - 1`) rather than an edge step.
 fn edge_target(
     snapshot: &Snapshot,
     text: &str,
@@ -1483,30 +2272,14 @@ fn edge_target(
         None => (s.strip_suffix('-')?, false),
     };
     let s = s.trim_end().strip_suffix(')')?;
-    let mut depth = 0;
-    let open = s
-        .char_indices()
-        .rev()
-        .find_map(|(i, c)| match c {
-            ')' => {
-                depth += 1;
-                None
-            }
-            '(' if depth == 0 => Some(i),
-            '(' => {
-                depth -= 1;
-                None
-            }
-            _ => None,
-        })?;
+    let open = opening_bracket(s, '(', ')')?;
+    let before = s[..open].trim_end().strip_suffix('-')?;
     let inner = s[open + 1..].trim();
-    let incoming = inner.starts_with('<')
-        || s[..open]
-            .trim_end()
-            .strip_suffix('-')
-            .is_some_and(|b| b.ends_with('<'));
-    target_types(snapshot, inner, incoming, arrow_out)
-        .map(Context::VertexTarget)
+    let incoming = inner.starts_with('<') || before.ends_with('<');
+    Some(
+        target_types(snapshot, inner, incoming, arrow_out)
+            .map_or(Context::VertexSource, Context::VertexTarget),
+    )
 }
 
 /// The alternatives of an edge step as written between `-(` and `)-`, without a
@@ -2778,6 +3551,13 @@ fn member_type(snapshot: &Snapshot, dot: usize) -> MemberOf {
         .unwrap_or(dot);
     let object = &text[start..dot];
     if object.is_empty() {
+        // `RANGE[0, 10].STEP(2)`.
+        if let Some(inner) = text[..dot].strip_suffix(']')
+            && let Some(open) = opening_bracket(inner, '[', ']')
+            && trailing_word(&inner[..open]).eq_ignore_ascii_case("RANGE")
+        {
+            return MemberOf::Range;
+        }
         return call_result(snapshot, dot);
     }
     // An attribute of something (`a.b.`): its type is not tracked.
@@ -2913,8 +3693,12 @@ struct Builder<'a> {
     seen: HashSet<(String, u8)>,
     /// Range to replace (covers a typed `@`/`@@` prefix).
     replace: Option<Span>,
-    /// The clauses a SELECT block may continue with are already offered.
+    /// The clauses a SELECT block may continue with are already offered (or
+    /// none fits, inside a block that has to END first).
     clauses_listed: bool,
+    /// The word being typed is in lower case, which keywords then match as
+    /// well as the names that start like them (`end` and `endNode`).
+    lower_case: bool,
 }
 
 const BASE_TYPES: &[&str] = &[
@@ -2997,6 +3781,10 @@ const EXPRESSION_KEYWORDS: &[&str] = &[
     "IN",
     "IS NULL",
     "IS NOT NULL",
+    "IS EMPTY",
+    "IS NOT EMPTY",
+    "IS NUMERIC",
+    "IS NOT NUMERIC",
     "LIKE",
     "BETWEEN",
     "TRUE",
@@ -3010,7 +3798,8 @@ const EXPRESSION_KEYWORDS: &[&str] = &[
     "RANGE",
 ];
 
-const ORDER_BY_OPERATORS: &[&str] = &[
+/// The keywords that may follow a complete operand of an expression.
+const OPERAND_KEYWORDS: &[&str] = &[
     "AND",
     "OR",
     "NOT",
@@ -3019,7 +3808,17 @@ const ORDER_BY_OPERATORS: &[&str] = &[
     "IS NOT NULL",
     "LIKE",
     "BETWEEN",
+    "IS EMPTY",
+    "IS NOT EMPTY",
+    "IS NUMERIC",
+    "IS NOT NUMERIC",
+    "UNION",
+    "INTERSECT",
+    "MINUS",
 ];
+
+/// The leading entries of `OPERAND_KEYWORDS` that may follow a sort key.
+const ORDER_BY_OPERATORS: usize = 8;
 
 const SELECT_CLAUSES: &[&str] = &[
     "FROM",
@@ -3132,11 +3931,13 @@ impl Builder<'_> {
                 .unwrap_or(keyword),
         )
         .unwrap_or("");
-        self.push(
-            CompletionItem::new(keyword, kind::KEYWORD)
-                .documentation(doc)
-                .sort(format!("{sort}{keyword}")),
-        );
+        let mut item = CompletionItem::new(keyword, kind::KEYWORD)
+            .documentation(doc)
+            .sort(format!("{sort}{keyword}"));
+        if self.lower_case {
+            item.filter_text = Some(keyword.to_ascii_lowercase());
+        }
+        self.push(item);
     }
 
     fn snippet(&mut self, label: &str, body: &str, detail: &str) {
@@ -3228,7 +4029,7 @@ impl Builder<'_> {
                 self.clauses_listed = true;
                 if *stage == 7 && !only {
                     // After a sort key only an operator or the next clause fits.
-                    for operator in ORDER_BY_OPERATORS {
+                    for operator in &OPERAND_KEYWORDS[..ORDER_BY_OPERATORS] {
                         self.keyword(operator, "4");
                     }
                 } else if !only {
@@ -3431,22 +4232,22 @@ impl Builder<'_> {
                 self.keyword("TEMP_TABLE", "4");
             }
             Context::Type => self.types(),
-            Context::Statement => self.statement(),
-            Context::DmlStatement => {
-                self.expression(false);
-                for keyword in [
-                    "IF",
-                    "FOREACH",
-                    "WHILE",
-                    "CASE",
-                    "INSERT INTO",
-                    "DELETE",
-                    "BREAK",
-                    "CONTINUE",
-                ] {
-                    self.keyword(keyword, "4");
+            Context::Statement => self.statement(false),
+            Context::DmlStatement => self.dml_statement(),
+            Context::BranchStatement {
+                dml,
+                ends,
+                after_statement,
+            } => {
+                let rank = if *after_statement { "1" } else { "5" };
+                for end in ends {
+                    self.keyword(end, rank);
                 }
-                self.types();
+                if *dml {
+                    self.dml_statement();
+                } else {
+                    self.statement(true);
+                }
             }
             Context::TopLevel => self.top_level(),
             Context::LoadingStatement => self.loading_statement(),
@@ -3471,6 +4272,22 @@ impl Builder<'_> {
                 }
             }
             Context::Expression => self.expression(false),
+            Context::AfterOperand(words) => {
+                for word in words {
+                    self.keyword(word, "0");
+                }
+                for operator in OPERAND_KEYWORDS {
+                    self.keyword(operator, "4");
+                }
+            }
+            Context::BlockExpression(words) => {
+                for word in words {
+                    self.keyword(word, "0");
+                }
+                self.clauses_listed = true;
+                self.expression(false);
+            }
+            Context::Exceptions => self.locals(&[SymbolKind::Exception]),
             Context::LoadingExpression => self.expression(true),
             Context::Nothing => {}
         }
@@ -3486,6 +4303,18 @@ impl Builder<'_> {
                 return;
             }
             MemberOf::Nothing => return,
+            MemberOf::Range => {
+                let mut item = CompletionItem::new("STEP", kind::METHOD)
+                    .detail("STEP(n)")
+                    .documentation(
+                        "The step of a RANGE: `RANGE[0, 10].STEP(2)`.",
+                    );
+                if self.snippets {
+                    item = item.snippet("STEP($1)");
+                }
+                self.push(item);
+                return;
+            }
             MemberOf::Value(ty) => ty.clone(),
         };
         // Accumulators attached to edges (`EDGE @w`) belong to edge aliases only.
@@ -3620,13 +4449,14 @@ impl Builder<'_> {
         let text = self.snapshot.source.code_text();
         // Jobs have none, not even those of a query before the job.
         let ancestors = ancestors_at(self.snapshot, self.offset);
-        if job_around(text, &ancestors, self.offset).is_some() {
+        let header = query_header_before(text, self.offset);
+        if job_around(text, &ancestors, self.offset, header).is_some() {
             return;
         }
         // Accumulators are block-scoped: those of the enclosing blocks, up to
         // the query. In unfinished code (`IF @@`) the parser may have ended
         // the query before the cursor; then the latest query before it is used.
-        let header = query_header_before(text, self.offset).unwrap_or(0);
+        let header = header.unwrap_or(0);
         let mut extra: Vec<(String, String, bool)> = Vec::new();
         let symbols: Vec<_> = if analysis
             .query_scope_at(self.offset)
@@ -3846,18 +4676,27 @@ impl Builder<'_> {
         let in_select = ancestors_at(self.snapshot, self.offset)
             .iter()
             .any(|n| n.kind() == "select_statement");
-        if in_select && !self.clauses_listed {
+        // (In brackets the expression goes on before any clause.)
+        let text = self.snapshot.source.code_text();
+        if in_select
+            && !self.clauses_listed
+            && enclosing_parenthesis(text, self.offset).is_none()
+        {
             for clause in SELECT_CLAUSES {
                 self.keyword(clause, "4");
             }
         }
     }
 
-    fn statement(&mut self) {
+    /// The statements of a query body; `in_block` in a branch of a block, where
+    /// no exception is declared.
+    fn statement(&mut self, in_block: bool) {
         self.expression(false);
         self.types();
         for keyword in STATEMENT_KEYWORDS {
-            self.keyword(keyword, "4");
+            if !(in_block && *keyword == "EXCEPTION") {
+                self.keyword(keyword, "4");
+            }
         }
         self.snippet(
             "SELECT block",
@@ -3919,6 +4758,27 @@ impl Builder<'_> {
             "CREATE DIRECTED VIRTUAL EDGE ${1:Name} (FROM ${2:Source}, TO ${3:Target}${0});",
             "declare an in-memory edge type for this query",
         );
+    }
+
+    /// The statements of ACCUM, POST-ACCUM and UPDATE SET clauses, where no
+    /// other clause of the SELECT fits.
+    fn dml_statement(&mut self) {
+        self.clauses_listed = true;
+        self.expression(false);
+        for keyword in [
+            "IF",
+            "FOREACH",
+            "WHILE",
+            "CASE",
+            "INSERT INTO",
+            "DELETE",
+            "BREAK",
+            "CONTINUE",
+            "RAISE",
+        ] {
+            self.keyword(keyword, "4");
+        }
+        self.types();
     }
 
     fn top_level(&mut self) {
@@ -4531,6 +5391,544 @@ mod tests {
             "CREATE QUERY q() {\n  R = SELECT t FROM Person:s -(Knows|\n}\n",
         );
         assert!(has(&found, &["Knows"]), "{found:?}");
+    }
+
+    /// `body` (with a `|` cursor) put in a query with some names to offer.
+    fn block_query(body: &str) -> String {
+        format!(
+            "CREATE QUERY q(INT x, VERTEX<Person> p) {{\n  SetAccum<INT> @@s;\n  SumAccum<INT> @@n;\n  S = {{p}};\n{body}\n}}\n"
+        )
+    }
+
+    fn in_block(body: &str) -> Vec<String> {
+        labels(&block_query(body))
+    }
+
+    fn check_block(body: &str, wanted: &[&str], unwanted: &[&str]) {
+        let found = in_block(body);
+        assert!(
+            !wanted.is_empty() && has(&found, wanted),
+            "{body:?}: {found:?}"
+        );
+        assert!(
+            unwanted
+                .iter()
+                .all(|u| !found.contains(&u.to_string())),
+            "{body:?}: {found:?}"
+        );
+    }
+
+    /// The sort text of `label` at `|` in `body` (see `block_query`).
+    fn sort_in_block(body: &str, label: &str) -> String {
+        let (text, offset) = cursor(&block_query(body));
+        let fixture = Fixture::with_schema(&text, SCHEMA);
+        let snapshot = fixture.snapshot();
+        completion(&snapshot, snapshot.position(offset), true)
+            .items
+            .into_iter()
+            .find(|i| i.label == label)
+            .and_then(|i| i.sort_text)
+            .unwrap_or_else(|| panic!("no {label} at {body:?}"))
+    }
+
+    fn accum(rest: &str) -> String {
+        format!("  R = SELECT s FROM S:s ACCUM {rest};")
+    }
+
+    #[test]
+    fn block_headers_offer_the_keyword_that_ends_them() {
+        // After a complete operand, the keyword and the operators that go on.
+        check_block(
+            "  IF x > 5 TH|",
+            &["THEN", "AND", "BETWEEN"],
+            &["DO", "END", "abs", "x"],
+        );
+        check_block(
+            "  IF x > 5 THEN\n    PRINT x;\n  ELSE IF x < 2 |",
+            &["THEN"],
+            &["ELSE", "END"],
+        );
+        check_block("  IF @@s.contains(x) |", &["THEN"], &[]);
+        check_block("  IF p.name == \"IF\" |", &["THEN"], &[]);
+        check_block("  IF x > 5 /* THEN */ |", &["THEN"], &[]);
+        check_block("  IF x BETWEEN 1 AND 3 |", &["THEN"], &[]);
+        check_block("  IF x < p.interval |", &["THEN"], &[]);
+        check_block(
+            "  IF p.since > now() - INTERVAL 1 DAY |",
+            &["THEN"],
+            &[],
+        );
+        check_block("  WHILE x < 5 |", &["DO", "LIMIT", "AND"], &["THEN"]);
+        check_block("  WHILE x < 5 LIMIT 3 |", &["DO"], &["LIMIT", "THEN"]);
+        check_block("  FOREACH v IN @@s |", &["DO", "UNION"], &["THEN"]);
+        check_block("  FOREACH v : @@s |", &["DO"], &[]);
+        check_block("  FOREACH i IN RANGE[0, x] |", &["DO"], &[]);
+        check_block("  CASE WHEN x > 1 |", &["THEN"], &["DO"]);
+        check_block("  INT y = CASE WHEN x > 1 |", &["THEN"], &[]);
+        check_block("  INT y = CASE x WHEN 1 |", &["THEN"], &[]);
+        check_block("  INT y = CASE |", &["WHEN", "x"], &["THEN"]);
+        check_block("  INT y = CASE x |", &["WHEN", "AND"], &["x"]);
+        // Not before the operand is complete, nor inside brackets of the header.
+        check_block("  IF x > |", &["x", "abs"], &["THEN"]);
+        check_block("  IF abs(x |", &["x"], &["THEN"]);
+        check_block("  IF (x > 5 |", &["x"], &["THEN"]);
+        check_block("  IF x BETWEEN 1 |", &["AND"], &["THEN"]);
+        check_block("  INT y = CASE x + |", &["x"], &["WHEN"]);
+        check_block("  WHILE x < 5 LIMIT |", &["x"], &["DO"]);
+        check_block("  FOREACH i IN RANGE |", &["x"], &["DO"]);
+        check_block(
+            "  IF p.since > now() - INTERVAL (x + 1) |",
+            &["x"],
+            &["THEN"],
+        );
+        check_block("  FOREACH v : |", &["x"], &["DO"]);
+        // A commented-out IF is none.
+        check_block("  // IF x > 5\n  PRINT x |", &["x"], &["THEN"]);
+        // Only IN follows the variables of a FOREACH, only WHEN an EXCEPTION.
+        assert_eq!(in_block("  FOREACH (k, v) |"), ["IN"]);
+        assert_eq!(in_block("  TRY\n    PRINT x;\n  EXCEPTION |"), ["WHEN"]);
+        assert_eq!(
+            in_block("  TRY\n    PRINT x;\n  EXCEPTION WHEN e1 |"),
+            ["THEN"]
+        );
+    }
+
+    #[test]
+    fn block_branches_offer_the_keywords_that_continue_or_close_them() {
+        // After a statement of a branch: more statements, or what follows the branch.
+        check_block(
+            "  IF x > 5 THEN\n    PRINT x;\n  |",
+            &["ELSE", "END", "PRINT"],
+            &["WHEN", "EXCEPTION"],
+        );
+        check_block(
+            "  IF x > 5 THEN\n    PRINT x;\n  ELSE\n    PRINT x;\n  |",
+            &["END"],
+            &["ELSE"],
+        );
+        check_block(
+            "  WHILE x < 5 DO\n    x = x + 1;\n  |",
+            &["END"],
+            &["ELSE"],
+        );
+        check_block(
+            "  CASE WHEN x > 1 THEN\n    PRINT x;\n  |",
+            &["WHEN", "ELSE", "END"],
+            &[],
+        );
+        check_block(
+            "  TRY\n    PRINT x;\n  |",
+            &["EXCEPTION", "PRINT"],
+            &["END"],
+        );
+        check_block(
+            "  TRY\n    PRINT x;\n  EXCEPTION WHEN e1 THEN\n    PRINT x;\n  |",
+            &["WHEN", "ELSE", "END"],
+            &[],
+        );
+        check_block(
+            "  TRY\n    PRINT x;\n  EXCEPTION WHEN e1 THEN\n    PRINT x;\n  ELSE\n    PRINT x;\n  |",
+            &["END"],
+            &["WHEN", "ELSE"],
+        );
+        // A branch may be empty, so they also come at its start.
+        check_block("  IF x > 5 THEN\n    |", &["PRINT", "ELSE", "END"], &[]);
+        check_block("  TRY\n    |", &["PRINT", "SELECT"], &["END"]);
+        // A closed block is done.
+        check_block(
+            "  IF x > 5 THEN\n    PRINT x;\n  END;\n  |",
+            &["PRINT", "EXCEPTION"],
+            &["ELSE", "END"],
+        );
+        check_block(
+            "  WHILE x < 5 DO\n    IF x > 1 THEN\n      PRINT x;\n    END;\n  |",
+            &["END"],
+            &["ELSE"],
+        );
+        // The results of a CASE expression are expressions.
+        check_block(
+            "  INT y = CASE WHEN x > 1 THEN |",
+            &["x", "abs"],
+            &["PRINT", "SELECT", "END"],
+        );
+        check_block(
+            "  INT y = CASE WHEN x > 1 THEN 2 |",
+            &["WHEN", "ELSE", "END", "AND"],
+            &["x"],
+        );
+        check_block(
+            "  INT y = CASE WHEN x > 1 THEN 2 ELSE 3 |",
+            &["END"],
+            &["WHEN", "ELSE"],
+        );
+        // A SELECT in a branch continues with its clauses.
+        check_block(
+            "  IF x > 1 THEN\n    R = SELECT s FROM S:s WHERE s.age > 3 |",
+            &["ACCUM", "LIMIT"],
+            &["ELSE", "END"],
+        );
+    }
+
+    #[test]
+    fn else_if_chains_and_ifs_in_else_branches_close_their_own_blocks() {
+        // `ELSE IF` on one line continues the IF: one END closes the chain.
+        check_block(
+            "  IF x > 5 THEN\n    PRINT x;\n  ELSE IF x < 2 THEN\n    PRINT x;\n  END;\n  |",
+            &["PRINT"],
+            &["ELSE", "END"],
+        );
+        // An ELSE branch that is an IF on its own line leaves the IF open after it.
+        check_block(
+            "  IF x > 5 THEN\n    PRINT x;\n  ELSE\n    IF x < 2 THEN PRINT x; END;\n  |",
+            &["END"],
+            &["ELSE"],
+        );
+        // GSQL also reads ELSE IF as a nested IF, closed on the chain's line: `END END`.
+        check_block(
+            "  WHILE x < 9 DO\n    IF x > 5 THEN x = 1; ELSE IF x < 2 THEN x = 3; END END;\n    x = x + 1;\n  |",
+            &["END"],
+            &["ELSE"],
+        );
+        check_block(
+            "  WHILE x < 9 DO\n    IF x > 5 THEN x = 1; ELSE IF x < 2 THEN x = 3; END;\n  |",
+            &["END"],
+            &["ELSE"],
+        );
+        check_block(
+            "  WHILE x < 9 DO\n    IF x > 5 THEN x = 1; ELSE IF x < 2 THEN x = 3; END;\n  END;\n  |",
+            &["PRINT"],
+            &["ELSE", "END"],
+        );
+        assert_eq!(
+            in_block(
+                "  IF x > 5 THEN PRINT x; ELSE IF x < 2 THEN PRINT x; END |"
+            ),
+            ["END"]
+        );
+        // The same in an ACCUM clause (tests/fixtures/nested_else_if.gsql),
+        // where the second END may as well close the FOREACH: the clauses too.
+        check_block(
+            "  R = SELECT s FROM S:s\n      POST-ACCUM\n        FOREACH i IN RANGE[0, x] DO\n          IF i > 1 THEN @@n += 1\n          ELSE IF i < 0 THEN @@n += 2\n          ELSE @@n += 3 END END,\n          @@n += i |",
+            &["END", "POST-ACCUM"],
+            &["ELSE"],
+        );
+    }
+
+    #[test]
+    fn accum_clauses_start_statements_and_hold_back_the_select_clauses() {
+        check_block(
+            &accum("IF s.age > 3 |"),
+            &["THEN"],
+            &["POST-ACCUM", "HAVING"],
+        );
+        check_block(
+            &accum("IF s.age > 3 THEN @@n += 1 |"),
+            &["ELSE", "END"],
+            &["POST-ACCUM", "WHEN"],
+        );
+        check_block(
+            &accum("IF s.age > 3 THEN @@n += 1 ELSE @@n += 2 |"),
+            &["END"],
+            &["ELSE", "POST-ACCUM"],
+        );
+        check_block(
+            &accum("CASE WHEN s.age > 3 THEN @@n += 1 |"),
+            &["WHEN", "ELSE", "END"],
+            &["POST-ACCUM"],
+        );
+        check_block(
+            &accum("IF s.age > 3 THEN @@n += 1, |"),
+            &["IF", "FOREACH", "RAISE"],
+            &["ELSE", "END", "POST-ACCUM"],
+        );
+        check_block(
+            &accum("IF s.age > 3 THEN @@n += 1 END |"),
+            &["POST-ACCUM"],
+            &["ELSE", "END"],
+        );
+        check_block(
+            &accum("IF s.age > 3 THEN @@n += 1 END, |"),
+            &["IF", "WHILE"],
+            &["POST-ACCUM"],
+        );
+        check_block(&accum("|"), &["IF", "CASE"], &["POST-ACCUM", "FROM"]);
+        // Only a whole statement is followed by ELSE or END.
+        check_block(
+            &accum("IF s.age > 3 THEN DOUBLE |"),
+            &["x"],
+            &["ELSE", "END"],
+        );
+        check_block(
+            &accum("IF s.age > 3 THEN @@n |"),
+            &["x"],
+            &["ELSE", "END"],
+        );
+        check_block(
+            &accum("FOREACH i IN RANGE[0, 3] DO BREAK |"),
+            &["END"],
+            &[],
+        );
+        check_block(
+            &accum("IF s.age > 3 THEN RAISE e1 |"),
+            &["ELSE", "END"],
+            &[],
+        );
+        check_block(
+            &accum("IF s.age > 3 THEN INT n |"),
+            &["ELSE", "END"],
+            &[],
+        );
+        // The statements of `POST-ACCUM (t)` and of the SET of UPDATE.
+        check_block(
+            "  R = SELECT s FROM S:s POST-ACCUM (s) |;",
+            &["IF", "CASE"],
+            &["POST-ACCUM", "HAVING"],
+        );
+        check_block(
+            "  R = SELECT s FROM S:s POST-ACCUM (s) CASE WHEN s.age > 3 THEN |;",
+            &["IF", "FOREACH"],
+            &["POST-ACCUM"],
+        );
+        check_block(
+            "  UPDATE s FROM S:s SET CASE WHEN s.age > 3 THEN |",
+            &["IF", "FOREACH"],
+            &[],
+        );
+        check_block(
+            "  UPDATE s FROM S:s SET s.age = 1, |",
+            &["IF", "CASE"],
+            &[],
+        );
+        // A comma in brackets separates arguments.
+        check_block(
+            &accum("@@n += max(1, |"),
+            &["x", "abs"],
+            &["IF", "POST-ACCUM", "FROM"],
+        );
+        check_block(
+            &accum("FOREACH i IN RANGE[0, |"),
+            &["x"],
+            &["IF", "POST-ACCUM"],
+        );
+        // The WHEN of SAMPLE is no branch of a CASE around the SELECT.
+        check_block(
+            "  CASE WHEN x > 1 THEN\n    R = SELECT t FROM S:s -(Knows:e)- Person:t SAMPLE 2 EDGE WHEN s.age > 3 |",
+            &["WHERE", "ACCUM"],
+            &["THEN"],
+        );
+        assert_eq!(
+            in_block(
+                "  R = SELECT t FROM S:s -(Knows:e)- Person:t SAMPLE 2 EDGE |;"
+            ),
+            ["WHEN", "PINNED"]
+        );
+        assert_eq!(
+            in_block(
+                "  R = SELECT t FROM S:s -(Knows:e)- Person:t SAMPLE 0.5% TARGET |;"
+            ),
+            ["WHEN", "PINNED"]
+        );
+    }
+
+    #[test]
+    fn block_tracking_reads_strings_comments_and_names_as_the_parser_does() {
+        // A string may span lines; the keywords in it are text.
+        check_block(
+            "  STRING y = CASE WHEN x > 1 THEN \"a\nIF b\" ELSE \"c\" END;\n  |",
+            &["PRINT", "IF"],
+            &["END", "ELSE"],
+        );
+        check_block(
+            "  IF x > 5 THEN\n    PRINT \"first\n    end\";\n  |",
+            &["ELSE", "END"],
+            &[],
+        );
+        // So are comments, members and accumulator names.
+        check_block(
+            "  IF x > 5 THEN /* END */\n    PRINT x; // END\n    PRINT p.end, @@end;\n  |",
+            &["ELSE", "END"],
+            &[],
+        );
+        check_block(
+            "  SumAccum<INT> @@countAccum;\n  IF @@countAccum < 5 |",
+            &["THEN"],
+            &[],
+        );
+        let found = labels(
+            "CREATE QUERY q() SYNTAX v2 {\n  R = SELECT s FROM Person:s ORDER BY s.interval |\n}\n",
+        );
+        assert!(has(&found, &["ASC", "DESC", "LIMIT"]), "{found:?}");
+        // A block of another query, or after the body's brace, is not open here.
+        let found = labels(
+            "CREATE QUERY a(INT x) {\n  IF x > 1 THEN\n}\nCREATE QUERY b(INT x) {\n  PRINT x;\n  |\n}\n",
+        );
+        assert!(has(&found, &["PRINT"]), "{found:?}");
+        assert!(!found.contains(&"END".to_string()), "{found:?}");
+        let found =
+            labels("CREATE QUERY q(INT x) {\n  TRY x = 1; EXCEPTION\n}|");
+        assert!(found.contains(&"x".to_string()), "{found:?}");
+        // An openCypher body has no GSQL blocks.
+        let found = labels(
+            "CREATE OPENCYPHER QUERY cq() FOR GRAPH Social {\n  MATCH (n) FOREACH (v IN [1] | SET n.a = v) RETURN n |\n}\n",
+        );
+        assert_ne!(found, ["IN"]);
+        assert!(!found.contains(&"DO".to_string()), "{found:?}");
+        // RAISE and handlers take a declared exception; a declaration names a new one.
+        let exception = "CREATE QUERY q() {\n  EXCEPTION e1 (40001);\n";
+        assert_eq!(labels(&format!("{exception}  RAISE |\n}}\n")), ["e1"]);
+        assert_eq!(
+            labels(&format!(
+                "{exception}  TRY\n    RAISE e1;\n  EXCEPTION WHEN |\n}}\n"
+            )),
+            ["e1"]
+        );
+        assert!(labels("CREATE QUERY q() {\n  EXCEPTION |\n}\n").is_empty());
+    }
+
+    #[test]
+    fn block_keywords_sort_before_the_words_that_merely_match() {
+        // BETWEEN matches a typed THEN with one typo.
+        let header = "  IF x > 5 TH|";
+        assert!(
+            sort_in_block(header, "THEN") < sort_in_block(header, "BETWEEN")
+        );
+        // After a statement of a branch the closers come before the types;
+        // at its start, after the statements.
+        let after = "  IF x > 5 THEN\n    PRINT x;\n  |";
+        assert!(sort_in_block(after, "END") < sort_in_block(after, "EDGE"));
+        let start = "  IF x > 5 THEN\n    |";
+        assert!(sort_in_block(start, "END") > sort_in_block(start, "PRINT"));
+    }
+
+    #[test]
+    fn keywords_typed_in_lower_case_filter_as_typed() {
+        let filter = |body: &str| {
+            let (text, offset) = cursor(&block_query(body));
+            let fixture = Fixture::with_schema(&text, SCHEMA);
+            let snapshot = fixture.snapshot();
+            completion(&snapshot, snapshot.position(offset), true)
+                .items
+                .into_iter()
+                .find(|i| i.label == "END")
+                .map(|i| i.filter_text)
+        };
+        // (So `end` is as good a match for END as for a name like `endNode`.)
+        let branch = "  IF x > 5 THEN\n    PRINT x;\n  ";
+        assert_eq!(
+            filter(&format!("{branch}en|")),
+            Some(Some("end".to_string()))
+        );
+        assert_eq!(filter(&format!("{branch}EN|")), Some(None));
+    }
+
+    #[test]
+    fn statements_without_a_node_yet_offer_their_next_keyword() {
+        let check = |body: &str, wanted: &[&str], unwanted: &[&str]| {
+            check_block(body, wanted, unwanted)
+        };
+        // A SELECT before its FROM.
+        check("  R = SELECT s FR|", &["FROM", "INTO", "AS"], &["abs"]);
+        check("  R = SELECT s.name AS n |", &["FROM", "INTO"], &["AS"]);
+        check("  R = SELECT s INTO T |", &["FROM"], &["INTO", "AS"]);
+        // UPDATE: FROM, SET, and WHERE after the SET statements.
+        assert_eq!(in_block("  UPDATE s |"), ["FROM"]);
+        assert_eq!(in_block("  UPDATE s FROM S:s |"), ["SET"]);
+        check("  UPDATE s FROM S:s SET s.age = 3 |", &["WHERE"], &["IF"]);
+        check(
+            "  UPDATE s FROM S:s SET IF s.age > 3 THEN s.age = 3 END |",
+            &["WHERE"],
+            &[],
+        );
+        // SAMPLE: EDGE or TARGET after the size.
+        let sample = |size: &str| {
+            in_block(&format!(
+                "  R = SELECT t FROM S:s -(Knows:e)- Person:t SAMPLE {size} |;"
+            ))
+        };
+        for size in ["10", "10%", "0.5", "x"] {
+            assert_eq!(sample(size), ["EDGE", "TARGET"], "{size}");
+        }
+        // INSERT: VALUES after the target, with or without columns.
+        assert_eq!(in_block("  INSERT INTO Person |"), ["VALUES"]);
+        assert_eq!(in_block("  INSERT INTO Knows (FROM, TO) |"), ["VALUES"]);
+        check(
+            &accum("IF s.age > 3 THEN INSERT INTO Knows (FROM, TO) |"),
+            &["VALUES"],
+            &["END"],
+        );
+    }
+
+    #[test]
+    fn operands_and_names_end_where_the_grammar_says() {
+        // A subtraction after a call is no edge step of a pattern.
+        check_block("  IF abs(x) - |", &["x", "abs"], &["ANY"]);
+        // Words that are only keywords elsewhere may name variables.
+        assert!(has(
+            &labels("CREATE QUERY q(BOOL on) {\n  IF on |\n}\n"),
+            &["THEN"]
+        ));
+        check_block("  FOREACH v IN {p} |", &["DO"], &[]);
+        check_block(
+            "  INT totalAccum = 1;\n  IF totalAccum < 5 |",
+            &["THEN"],
+            &[],
+        );
+        // The tests of a value, and ESCAPE after a LIKE pattern.
+        check_block("  IF p.name LIKE \"a%\" |", &["ESCAPE", "THEN"], &[]);
+        check_block("  IF p.name |", &["IS EMPTY", "IS NUMERIC"], &[]);
+        // New names and members.
+        assert!(in_block("  FOREACH |").is_empty());
+        assert_eq!(in_block("  FOREACH i IN RANGE[0, 3].|"), ["STEP"]);
+        check_block("  PRINT p.raise |", &["x"], &[]);
+        // In brackets no clause of the SELECT fits.
+        check_block(
+            "  R = SELECT s FROM S:s WHERE abs(1, |) > 0;",
+            &["x"],
+            &["ACCUM", "LIMIT"],
+        );
+    }
+
+    #[test]
+    fn unfinished_and_compact_code_keeps_the_blocks_in_step() {
+        // A header without THEN goes on as its branch.
+        check_block(
+            "  WHILE x < 9 DO\n    IF x > 5\n      PRINT x;\n    END;\n  |",
+            &["END"],
+            &["ELSE"],
+        );
+        // A SELECT missing its `;` before an IF: a statement IF, not an ACCUM one.
+        check_block(
+            "  S = SELECT s FROM S:s ACCUM @@n += 1\n  IF TRUE THEN\n    |",
+            &["PRINT", "SELECT", "END"],
+            &[],
+        );
+        // In an ACCUM clause the `;` ends the SELECT, not a nested IF.
+        check_block(
+            "  WHILE x < 9 DO\n    R = SELECT s FROM S:s ACCUM IF s.age > 3 THEN @@n += 1 ELSE IF s.age > 1 THEN @@n += 2 END; END;\n  |",
+            &["EXCEPTION"],
+            &["END"],
+        );
+        // `END END` in an ACCUM clause may close two blocks: both readings fit.
+        check_block(
+            &accum(
+                "IF x > 1 THEN @@n += 1 ELSE IF x > 2 THEN IF x > 3 THEN @@n += 2 ELSE IF x > 4 THEN @@n += 3 END END\n      |",
+            ),
+            &["END", "POST-ACCUM"],
+            &[],
+        );
+        // The END of a nested IF on the line of the chain's END, after its `;`.
+        check_block(
+            "  IF x > 5 THEN PRINT x; ELSE IF x < 2 THEN PRINT x; END; |",
+            &["END", "PRINT"],
+            &[],
+        );
+        // A string over lines with `/*` in it, CRLF line ends, `"""` strings.
+        check_block("  PRINT \"a\n /* b\";\n  PRINT x |", &["x"], &[]);
+        check_block(
+            "  IF x > 5 THEN\r\n    PRINT \"\"\"a\r\nEND\"\"\";\r\n  |",
+            &["ELSE", "END"],
+            &[],
+        );
     }
 
     #[test]

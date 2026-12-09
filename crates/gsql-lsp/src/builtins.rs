@@ -2015,7 +2015,7 @@ pub static KEYWORDS: &[(&str, &str)] = &[
     ("THEN", "Starts the branch of IF ... THEN or WHEN ... THEN."),
     (
         "ELSE",
-        "The fallback branch of IF or CASE; `ELSE IF` continues an IF.",
+        "The fallback branch of IF, CASE or TRY; `ELSE IF` continues an IF.",
     ),
     (
         "WORKLOAD",
