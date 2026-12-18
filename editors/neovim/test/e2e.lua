@@ -278,13 +278,18 @@ check(
     .. vim.inspect(vim.api.nvim_buf_get_lines(wbuf, 0, -1, false))
 )
 
--- :checkhealth gsql (opens its own buffer, so it runs last).
+-- :checkhealth gsql (opens its own buffer, so it runs last). Since Neovim 0.13 the
+-- checks run in the background and fill the buffer later, so wait for the report.
 vim.cmd("checkhealth gsql")
-local report = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
-check(
-  report:find("language server: gsql-lsp", 1, true) ~= nil
+local health = vim.api.nvim_get_current_buf()
+local function health_report_complete()
+  local report = table.concat(vim.api.nvim_buf_get_lines(health, 0, -1, false), "\n")
+  return report:find("language server: gsql-lsp", 1, true) ~= nil
     and report:find("from setup", 1, true) ~= nil
-    and report:find("parser for gsql is installed", 1, true) ~= nil,
+    and report:find("parser for gsql is installed", 1, true) ~= nil
+end
+check(
+  vim.wait(10000, health_report_complete, 50),
   ":checkhealth gsql finds the server and the parser"
 )
 

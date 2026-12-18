@@ -213,7 +213,13 @@ check(vim.fn.executable(installed) == 1, "install = 'auto' installs the server w
 vim.fn.delete(installed)
 sh(('cp %s %s'):format(vim.fn.shellescape(bin), vim.fn.shellescape(installed)))
 vim.cmd('checkhealth gsql')
-local report = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n')
+-- Since Neovim 0.13 the checks run in the background, so wait for the report.
+local health = vim.api.nvim_get_current_buf()
+local report = ''
+vim.wait(10000, function()
+  report = table.concat(vim.api.nvim_buf_get_lines(health, 0, -1, false), '\n')
+  return report:find(':GsqlInstall downloads gsql-lsp-', 1, true) ~= nil
+end, 50)
 check(report:find('installed by :GsqlInstall', 1, true) ~= nil, ':checkhealth gsql says where the binary came from')
 check(report:find(':GsqlInstall downloads gsql-lsp-' .. host.target, 1, true) ~= nil, ':checkhealth gsql shows the download source')
 
