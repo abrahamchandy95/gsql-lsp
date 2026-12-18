@@ -36,6 +36,7 @@ lint:
 editor-test: neovim-test
 	python3 editors/vscode/test/tokenize.py --test
 	vim -N -u NONE -es -S editors/vim/test/syntax.vim </dev/null
+	vim -N -u NONE -es -S editors/vim/test/ftplugin.vim </dev/null
 
 neovim-test: build
 	GSQL_LSP_BIN=$(GSQL_LSP_BIN) nvim --headless --clean -u NONE -l editors/neovim/test/e2e.lua

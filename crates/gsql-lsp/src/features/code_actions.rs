@@ -442,7 +442,8 @@ fn type_for_value(snapshot: &Snapshot, value: Node) -> String {
                 "VERTEX" | "EDGE" => {
                     format!("SetAccum<{value_type}>")
                 }
-                "BOOL" => "OrAccum".to_string(),
+                // Nested, a bare `OrAccum` reads as a tuple name.
+                "BOOL" => "OrAccum<BOOL>".to_string(),
                 other => format!("SumAccum<{other}>"),
             };
             format!("MapAccum<{key}, {inner}>")
@@ -1146,7 +1147,7 @@ mod tests {
     #[test]
     fn declares_accumulators_with_guessed_types() {
         let found = actions(
-            "CREATE QUERY q() {\n  PRINT 1;\n  @@counts += (\"a\" -> 1);\n  @@total += 1.5;\n}\n",
+            "CREATE QUERY q() {\n  PRINT 1;\n  @@counts += (\"a\" -> 1);\n  @@total += 1.5;\n  @@flags += (\"a\" -> TRUE);\n  @@seen += TRUE;\n}\n",
             &[],
         );
         let titles: Vec<&str> = found
@@ -1163,6 +1164,14 @@ mod tests {
             titles.contains(&"Declare `SumAccum<DOUBLE> @@total`"),
             "{titles:?}"
         );
+        // Nested, an OrAccum takes its type (a bare one is a tuple name).
+        assert!(
+            titles.contains(
+                &"Declare `MapAccum<STRING, OrAccum<BOOL>> @@flags`"
+            ),
+            "{titles:?}"
+        );
+        assert!(titles.contains(&"Declare `OrAccum @@seen`"), "{titles:?}");
         let edit = &found[0].edit.changes[MAIN_URI][0];
         assert!(
             edit.new_text.starts_with("  MapAccum"),

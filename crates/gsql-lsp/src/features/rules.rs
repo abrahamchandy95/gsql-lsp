@@ -1166,6 +1166,24 @@ impl<'s> Checker<'s, '_> {
             }
             _ => {}
         }
+        // The places that may hold an accumulator: a MapAccum value, an
+        // ArrayAccum element and a GroupByAccum accumulator.
+        let nested: Vec<Node> = match kind.as_str() {
+            "mapaccum" => arguments
+                .get(1)
+                .copied()
+                .into_iter()
+                .collect(),
+            "arrayaccum" => arguments,
+            "groupbyaccum" => arguments
+                .iter()
+                .filter_map(|a| a.child_by_field_id(field::TYPE))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for argument in nested {
+            self.untyped_nested_accumulator(argument);
+        }
     }
 
     /// The number and form of an accumulator type's arguments.
@@ -1318,6 +1336,41 @@ impl<'s> Checker<'s, '_> {
             vec![edit],
             true,
         );
+        self.out.push(d);
+    }
+
+    /// `MapAccum<STRING, OrAccum>`: inside another accumulator an OrAccum or
+    /// AndAccum is written with its type, which a fix adds. The query compiler
+    /// takes the bare name there for a tuple type: "The tuple name OrAccum is
+    /// not defined" (the documentation's examples write `OrAccum<BOOL>` too).
+    fn untyped_nested_accumulator(&mut self, argument: Node) {
+        if argument.kind_id() != kind::ACCUMULATOR_TYPE
+            || !syntax::children_by_field(argument, "argument").is_empty()
+        {
+            return;
+        }
+        let Some(kind) = argument.child_by_field_id(field::KIND) else {
+            return;
+        };
+        let Some(name) = builtins::accumulator(self.text(kind))
+            .map(|a| a.name)
+            .filter(|name| matches!(*name, "OrAccum" | "AndAccum"))
+        else {
+            return;
+        };
+        let message = format!(
+            "An {name} inside another accumulator needs its type, `{name}<BOOL>`; the query compiler reads a bare `{name}` there as a tuple name (SEM-45)"
+        );
+        let mut d = diagnostic(
+            self.snapshot,
+            Span::of(argument),
+            severity::ERROR,
+            "accumulator-type",
+            message,
+        );
+        let end = Span::new(kind.end_byte(), kind.end_byte());
+        let edit = self.snapshot.edit(end, "<BOOL>");
+        add_fix(&mut d, format!("Write `{name}<BOOL>`"), vec![edit], true);
         self.out.push(d);
     }
 
@@ -3656,7 +3709,7 @@ mod tests {
     use crate::features::code_actions::code_actions;
     use crate::features::diagnostics::diagnostics;
     use crate::features::test_support::{
-        Fixture, SCHEMA_URI, actions, findings, with_code,
+        Fixture, SCHEMA_URI, actions, apply_fix, findings, with_code,
     };
     use crate::lsp::types::{Position, Range};
 
@@ -5041,6 +5094,51 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
     }
 
+    #[test]
+    fn nested_or_and_accumulators_take_their_type() {
+        // TigerGraph: "The tuple name OrAccum is not defined" (SEM-45).
+        let text = "CREATE QUERY q() {\n  MapAccum<STRING, OrAccum> @supplier_active, @supplier_expedite;\n  MapAccum<BOOL, MapAccum<STRING, AndAccum>> @@b;\n  ArrayAccum<OrAccum> @@c[2];\n  GroupByAccum<STRING k, OrAccum flag> @@d;\n  TYPEDEF MapAccum<STRING, AndAccum> Flags;\n  ListAccum<OrAccum> @@e;\n  SetAccum<AndAccum> @@f;\n  MapAccum<OrAccum, INT> @@g;\n  PRINT @@b, @@c, @@d, @@e, @@f, @@g;\n}\n";
+        let or = "An OrAccum inside another accumulator needs its type, `OrAccum<BOOL>`; the query compiler reads a bare `OrAccum` there as a tuple name (SEM-45)";
+        let and = "An AndAccum inside another accumulator needs its type, `AndAccum<BOOL>`; the query compiler reads a bare `AndAccum` there as a tuple name (SEM-45)";
+        let found = findings(text, &[]);
+        // Where no accumulator may be, that is the only error.
+        assert_eq!(
+            with_code(&found, "accumulator-type"),
+            [
+                or,
+                and,
+                or,
+                or,
+                and,
+                "Only a ListAccum can be nested within a ListAccum",
+                "A SetAccum cannot contain accumulators; only ListAccum, ArrayAccum, MapAccum and GroupByAccum can",
+                "A MapAccum key cannot be an accumulator",
+            ]
+        );
+        let fixture = Fixture::new(text);
+        let severities: Vec<_> = diagnostics(&fixture.snapshot())
+            .into_iter()
+            .filter(|d| d.message == or)
+            .map(|d| d.severity)
+            .collect();
+        assert_eq!(severities, [Some(crate::lsp::types::severity::ERROR); 3]);
+        assert_eq!(
+            apply_fix(
+                "CREATE QUERY q() {\n  MapAccum<STRING, OrAccum> @@a;\n  PRINT @@a;\n}\n",
+                "Write `OrAccum<BOOL>`"
+            ),
+            "CREATE QUERY q() {\n  MapAccum<STRING, OrAccum<BOOL>> @@a;\n  PRINT @@a;\n}\n"
+        );
+        // Bare on their own, typed when nested; AvgAccum and the bitwise
+        // accumulators nest bare (the documentation's ArrayAccum example).
+        let valid = "CREATE QUERY ok() {\n  OrAccum @local_tier1;\n  AndAccum @@all;\n  OrAccum<BOOL> @@typed;\n  MapAccum<STRING, OrAccum<BOOL>> @supplier_active;\n  MapAccum<BOOL, MapAccum<STRING, AndAccum<BOOL>>> @@b;\n  ArrayAccum<OrAccum<BOOL>> @@c[2];\n  GroupByAccum<STRING k, OrAccum<BOOL> flag> @@d;\n  ArrayAccum<AvgAccum> @@avg[2];\n  ArrayAccum<BitwiseAndAccum> @@bits[2];\n  MapAccum<STRING, AvgAccum> @@m;\n  PRINT @@all, @@typed, @@b, @@c, @@d, @@avg, @@bits, @@m;\n}\n";
+        let found = findings(valid, &[]);
+        assert!(
+            with_code(&found, "accumulator-type").is_empty(),
+            "{found:?}"
+        );
+    }
+
     /// The findings (without `unused`) of a query over a Person/Knows schema.
     fn graph_findings(header: &str, body: &str) -> Vec<(String, String)> {
         let schema = "CREATE VERTEX Person (PRIMARY_ID id STRING, name STRING, age INT)\nCREATE UNDIRECTED EDGE Knows (FROM Person, TO Person, w INT)\nCREATE GRAPH G (Person, Knows)\nTYPEDEF TUPLE<STRING name, INT score> Rec;\n";
@@ -5054,7 +5152,7 @@ mod tests {
 
     #[test]
     fn map_input_is_judged_by_shape_kind_and_source() {
-        let declarations = "  MapAccum<STRING, SumAccum<INT>> @@m;\n  MapAccum<STRING, SumAccum<INT>> @mv;\n  MapAccum<INT, SumAccum<INT>> @@k;\n  MapAccum<STRING, Rec> @@mt;\n  MapAccum<Rec, INT> @@tk;\n  MapAccum<STRING, OrAccum> @@mo;\n  MapAccum<STRING, ListAccum<STRING>> @@ml;\n  SetAccum<INT> @@s;\n  SetAccum<STRING> @@ss;\n  ListAccum<INT> @@l;\n  SumAccum<INT> @@sum;\n  OrAccum @@or;\n  AvgAccum @@avg;\n  TYPEDEF SumAccum<INT> Cnt;\n  GroupByAccum<STRING k, Cnt c, SumAccum<INT> s> @@g;\n";
+        let declarations = "  MapAccum<STRING, SumAccum<INT>> @@m;\n  MapAccum<STRING, SumAccum<INT>> @mv;\n  MapAccum<INT, SumAccum<INT>> @@k;\n  MapAccum<STRING, Rec> @@mt;\n  MapAccum<Rec, INT> @@tk;\n  MapAccum<STRING, OrAccum<BOOL>> @@mo;\n  MapAccum<STRING, ListAccum<STRING>> @@ml;\n  SetAccum<INT> @@s;\n  SetAccum<STRING> @@ss;\n  ListAccum<INT> @@l;\n  SumAccum<INT> @@sum;\n  OrAccum @@or;\n  AvgAccum @@avg;\n  TYPEDEF SumAccum<INT> Cnt;\n  GroupByAccum<STRING k, Cnt c, SumAccum<INT> s> @@g;\n";
         let m =
             "A MapAccum<STRING, SumAccum<INT>> takes `(key -> value)` pairs";
         let cases: Vec<(&str, &str, String)> = vec![
@@ -5092,7 +5190,7 @@ mod tests {
             ("@@tk += (\"a\" -> 1);", "type-mismatch", "The keys of MapAccum<Rec, INT> are Rec, not a string".into()),
             ("@@m += (\"a\" -> @@m);", "type-mismatch", "A MapAccum<STRING, SumAccum<INT>> cannot be added to a SumAccum<INT>".into()),
             ("@@m += (\"a\" -> @@ss);", "type-mismatch", "A SetAccum<STRING> cannot be added to a SumAccum<INT>".into()),
-            ("@@mo += (\"a\" -> \"x\");", "type-mismatch", "A string cannot be added to an OrAccum".into()),
+            ("@@mo += (\"a\" -> \"x\");", "type-mismatch", "A string cannot be added to an OrAccum<BOOL>".into()),
             ("@@ml += (\"a\" -> 1);", "type-mismatch", "A number cannot be added to a ListAccum<STRING>".into()),
             ("@@or += \"a\";", "type-mismatch", "A string cannot be added to an OrAccum".into()),
             ("@@sum += TRUE;", "type-mismatch", "A boolean cannot be added to a SumAccum<INT>".into()),

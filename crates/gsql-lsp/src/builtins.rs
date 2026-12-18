@@ -1405,13 +1405,13 @@ pub static ACCUMULATORS: &[Accumulator] = &[
     Accumulator {
         name: "AndAccum",
         syntax: "AndAccum",
-        doc: "Logical AND of the accumulated BOOL values; starts as TRUE.",
+        doc: "Logical AND of the accumulated BOOL values; starts as TRUE. Inside another accumulator it is written `AndAccum<BOOL>`.",
         methods: &[],
     },
     Accumulator {
         name: "OrAccum",
         syntax: "OrAccum",
-        doc: "Logical OR of the accumulated BOOL values; starts as FALSE.",
+        doc: "Logical OR of the accumulated BOOL values; starts as FALSE. Inside another accumulator it is written `OrAccum<BOOL>`.",
         methods: &[],
     },
     Accumulator {

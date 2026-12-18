@@ -48,6 +48,7 @@ opts = {
 ## Formatting & Style
 
 - **Indentation**: Defaults to 4 spaces (`shiftwidth=4`, `softtabstop=4`, `expandtab`) per the GSQL Style Guide. Respects `.editorconfig`.
+- **Comment wrapping**: With a `'textwidth'`, typing past it breaks only a line that holds nothing but a comment; the new line starts with the same `//` (or `#`) and indent. Code and a comment after code are never broken, since the moved words would be read as code (`formatoptions-=t`, `+=cq`, over LazyVim's or your own value).
 - **Diagnostics**: Flags lowercase keywords and `#` comments (the style guide prefers `//`). Apply quick fixes with `source.fixAll`.
 
 ## Commands
@@ -84,6 +85,20 @@ vim.lsp.config('gsql_lsp', {
   root_markers = { { '.gsqlroot' }, { '.git' }, { 'README.md' } },
 })
 vim.lsp.enable('gsql_lsp')
+```
+
+Without the plugin its ftplugin does not run either. For its comment settings, under which typing past `'textwidth'` breaks only comment lines:
+
+```lua
+vim.api.nvim_create_autocmd('FileType', {
+  pattern = 'gsql',
+  callback = function()
+    vim.bo.commentstring = "// %s"
+    vim.bo.comments = "s1:/*,mb:*,ex:*/,://,:#"
+    vim.opt_local.formatoptions:remove("t")
+    vim.opt_local.formatoptions:append("cq")
+  end,
+})
 ```
 
 ## Server Resolution Order

@@ -1,7 +1,7 @@
 ;;; gsql-ts-mode.el --- Tree-sitter major mode for TigerGraph GSQL  -*- lexical-binding: t; -*-
 
 ;; Author: Abraham Chandy
-;; Version: 1.0.4
+;; Version: 1.0.5
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages, databases
 ;; URL: https://github.com/abrahamchandy95/gsql-lsp
@@ -245,6 +245,27 @@ The GSQL Style Guide indents the body of a block by 4 spaces."
       eos)
   "Tree-sitter node types that define named GSQL objects.")
 
+(defun gsql-ts-mode--auto-fill ()
+  "Break the line only if it holds nothing but a comment.
+A `//' or `#' comment goes on under the same marker and indentation.
+Code is not broken, nor a comment after code: the words moved to the
+next line would be read as code."
+  (let* ((state (syntax-ppss))
+         (start (and (nth 4 state) (nth 8 state))))
+    (when (and start
+               (save-excursion
+                 (goto-char start)
+                 (skip-chars-backward " \t")
+                 (bolp)))
+      (let ((fill-prefix
+             (or (save-excursion
+                   (goto-char start)
+                   (and (looking-at "\\(?://+\\|#+\\)[ \t]*")
+                        (buffer-substring (line-beginning-position)
+                                          (match-end 0))))
+                 fill-prefix)))
+        (do-auto-fill)))))
+
 ;;;###autoload
 (define-derived-mode gsql-ts-mode prog-mode "GSQL"
   "Major mode for TigerGraph GSQL, powered by tree-sitter."
@@ -253,6 +274,8 @@ The GSQL Style Guide indents the body of a block by 4 spaces."
   (setq-local comment-start "// ")
   (setq-local comment-end "")
   (setq-local comment-start-skip (rx (or "//" "#" "/*") (* (syntax whitespace))))
+  ;; `auto-fill-mode' breaks only a line that holds nothing but a comment.
+  (setq-local normal-auto-fill-function #'gsql-ts-mode--auto-fill)
   ;; The GSQL Style Guide: spaces instead of tabs.
   (setq-local indent-tabs-mode nil)
   (when (treesit-ready-p 'gsql)

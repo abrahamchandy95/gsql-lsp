@@ -419,6 +419,24 @@ fn snippets_agree_with_the_neovim_integration() {
         repo_file("editors/neovim/README.md").contains(ft_then_config),
         "editors/neovim/README.md"
     );
+    // Without the plugin, the README's FileType autocmd makes the comment
+    // settings of the ftplugin: only comment lines wrap at 'textwidth'.
+    let ftplugin = repo_file("editors/neovim/ftplugin/gsql.lua");
+    let comment_settings: Vec<&str> = ftplugin
+        .lines()
+        .filter(|l| {
+            l.starts_with("vim.bo.comment")
+                || l.starts_with("vim.opt_local.formatoptions")
+        })
+        .collect();
+    assert_eq!(comment_settings.len(), 4, "{comment_settings:?}");
+    let readme = repo_file("editors/neovim/README.md");
+    for line in comment_settings {
+        assert!(
+            readme.contains(&format!("\n    {line}\n")),
+            "`{line}` of the ftplugin missing from editors/neovim/README.md"
+        );
+    }
 
     // The settings table in the integration lists the same keys as the printed one.
     for path in printed_paths() {

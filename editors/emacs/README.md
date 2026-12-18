@@ -41,4 +41,11 @@ checkout, use a path instead:
 
 Open a `.gsql` file; `M-x eglot` starts the server if `eglot-ensure` is not used.
 
+## Comments and `auto-fill-mode`
+
+With `auto-fill-mode`, typing past `fill-column` breaks only a line that holds
+nothing but a comment; the new line starts with the same `//` (or `#`) and
+indentation. Code and a comment after code are never broken, since the words
+moved to the next line would be read as code.
+
 Status: not run (Emacs is not installed on the development machine).
