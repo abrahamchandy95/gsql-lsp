@@ -310,6 +310,61 @@ function M.find_checksum(text, name)
   end
 end
 
+--- The sha256 of a file, in lower-case hex. Neovim 0.12 and newer hash the
+--- file's bytes with vim.fn.sha256; Neovim 0.11 rejects a Blob that holds a
+--- NUL byte (E976), as every archive does, so there the system's tool does it.
+---@param path string
+---@return string? hash
+---@return string? err
+local function sha256_file(path)
+  local ok, hash = pcall(function()
+    return vim.fn.sha256(vim.fn.readblob(path))
+  end)
+  if ok then
+    return hash
+  end
+  local cmd
+  if vim.fn.executable("sha256sum") == 1 then
+    cmd = { "sha256sum", path }
+  elseif vim.fn.executable("shasum") == 1 then
+    cmd = { "shasum", "-a", "256", path }
+  elseif vim.fn.executable("certutil") == 1 then
+    cmd = { "certutil", "-hashfile", path, "SHA256" }
+  else
+    return nil,
+      ("can't compute the checksum of %s: %s, and no sha256sum, shasum or certutil is on PATH"):format(
+        path,
+        tostring(hash)
+      )
+  end
+  local started, result = pcall(function()
+    return vim.system(cmd, { text = true }):wait()
+  end)
+  if started and result.code == 0 then
+    -- `<hash>  <file>` (sha256sum, shasum) or the hash on a line of its own,
+    -- in byte pairs on older Windows (certutil).
+    for line in vim.gsplit(result.stdout or "", "\n", { plain = true }) do
+      local first = line:match("^\\?(%x+)")
+      if first and #first == 64 then
+        return first:lower()
+      end
+      local joined = line:gsub("%s", "")
+      if #joined == 64 and joined:match("^%x+$") then
+        return joined:lower()
+      end
+    end
+  end
+  return nil,
+    ("can't compute the checksum of %s with %s: %s"):format(
+      path,
+      cmd[1],
+      vim.trim(
+        started and ((result.stderr or "") .. (result.stdout or ""))
+          or tostring(result)
+      )
+    )
+end
+
 local installing = false
 
 --- Downloads `url` to `dest` with curl (wget as a fallback).
@@ -505,8 +560,10 @@ function M.install(opts, on_done)
         if err2 then
           return fail(err2)
         end
-        local actual =
-          vim.fn.sha256(vim.fn.readblob(tmp .. "/" .. archive_name))
+        local actual, herr = sha256_file(tmp .. "/" .. archive_name)
+        if not actual then
+          return fail(herr)
+        end
         if actual ~= expected then
           return fail(
             ("checksum mismatch for %s: expected %s, got %s. Nothing was installed."):format(
