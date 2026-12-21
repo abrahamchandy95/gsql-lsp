@@ -1,7 +1,7 @@
 //! Autocorrect: keyword typos found by trial reparsing, and suggestions for
 //! misspelled names.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -557,6 +557,43 @@ fn changed_between(
     Span::new(start, end.max(start))
 }
 
+thread_local! {
+    /// What a search asks between two trial parses, when it is to give way to
+    /// input (see [`GiveWay`]).
+    static INPUT_WAITS: RefCell<Option<Box<dyn Fn() -> bool>>> =
+        const { RefCell::new(None) };
+    /// A search gave way: it did not find all there is to find.
+    static GAVE_WAY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While this lives, the searches for typos on this thread give way to input:
+/// each stops at its next trial parse once `input_waits` says so. The server
+/// analyzes an edit ahead of the input like that, so a person who types on
+/// does not wait for a search whose result the next key makes worthless.
+pub struct GiveWay(());
+
+impl GiveWay {
+    pub fn to(input_waits: impl Fn() -> bool + 'static) -> GiveWay {
+        INPUT_WAITS.set(Some(Box::new(input_waits)));
+        GAVE_WAY.set(false);
+        GiveWay(())
+    }
+}
+
+impl Drop for GiveWay {
+    fn drop(&mut self) {
+        INPUT_WAITS.set(None);
+        GAVE_WAY.set(false);
+    }
+}
+
+/// Whether a search gave way since this was last asked. What was made with
+/// its result (typos, a repair, an index entry, diagnostics) is then not
+/// what a whole search gives, and is not to be used.
+pub fn gave_way() -> bool {
+    GAVE_WAY.replace(false)
+}
+
 /// Trial parses of statements with words replaced by keywords.
 struct Search<'s> {
     source: &'s str,
@@ -592,6 +629,12 @@ impl<'s> Search<'s> {
     }
 
     fn exhausted(&self) -> bool {
+        let waits = INPUT_WAITS
+            .with_borrow(|waits| waits.as_ref().is_some_and(|waits| waits()));
+        if waits {
+            GAVE_WAY.set(true);
+            return true;
+        }
         self.trials >= MAX_TRIALS
             || self.bytes >= MAX_TRIAL_BYTES
             || std::time::Instant::now() >= self.deadline
@@ -1780,6 +1823,11 @@ pub fn typos_and_repair(
         return (typos, repair);
     }
     let typos = Rc::new(typos_in(root, &source.text));
+    if GAVE_WAY.get() {
+        // The search gave way to input (see `GiveWay`): this is not kept, and
+        // the caller drops what it makes of it.
+        return (typos, None);
+    }
     let repair = Repair::new(source, &typos, encoding).map(Rc::new);
     LAST.set(Some((key, typos.clone(), repair.clone())));
     (typos, repair)
@@ -2015,6 +2063,44 @@ mod tests {
             .into_iter()
             .map(|t| (t.word, t.keyword))
             .collect()
+    }
+
+    /// A search that gives way to input says so, and what it found by then is
+    /// not kept for the next time the same text is asked about.
+    #[test]
+    fn a_search_gives_way_to_input() {
+        let keywords = |text: &str| -> Vec<String> {
+            let fixture = Fixture::new(text);
+            let snapshot = fixture.snapshot();
+            let (typos, _) = typos_and_repair(
+                snapshot.root(),
+                snapshot.source,
+                snapshot.encoding,
+            );
+            typos
+                .iter()
+                .map(|t| t.keyword.clone())
+                .collect()
+        };
+        let text =
+            "CREATE QUERY q() {\n  R = SELECT s FORM P:s;\n  PRINT R;\n}\n";
+        // (Only the answer for the last text is kept: this makes it another one.)
+        let forget = || keywords("CREATE QUERY other() {\n  PRINT 1\n}\n");
+        {
+            let _giving_way = GiveWay::to(|| true);
+            forget();
+            gave_way();
+            assert_eq!(keywords(text), Vec::<String>::new());
+            assert!(gave_way());
+            assert!(!gave_way(), "the answer is given once");
+        }
+        // Without input the whole search runs: the result above was not kept.
+        assert_eq!(keywords(text), ["FROM"]);
+        assert!(!gave_way());
+        forget();
+        let _giving_way = GiveWay::to(|| false);
+        assert_eq!(keywords(text), ["FROM"]);
+        assert!(!gave_way());
     }
 
     #[test]

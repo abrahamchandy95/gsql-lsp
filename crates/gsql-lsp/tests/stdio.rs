@@ -1288,3 +1288,47 @@ fn editing_a_document_asks_for_no_refresh_of_its_own_tokens() {
     client.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A request about the text as it is does not wait for the diagnostics of the
+/// edit before it: for a statement that is half typed they take a search that
+/// is far slower than the answer, and an editor asks with every key.
+#[test]
+fn a_completion_is_answered_before_the_diagnostics_of_the_edit() {
+    let root = temp_workspace("answer-first", &[]);
+    let mut client = Client::start(&root);
+    client.indexed();
+    let uri = gsql_lsp::uri::from_path(&root.join("query.gsql"));
+    client.open(&uri, QUERY);
+    client.diagnostics(&uri, |_| true);
+    // `PRINT S` becomes `PRINT`, typed no further: a syntax error.
+    replace_text(&mut client, &uri, 2, &QUERY.replace("PRINT S;", "PRINT"));
+    let completion = client.post(
+        "textDocument/completion",
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 2, "character": 7 } }),
+    );
+    let (mut answered, mut diagnosed) = (None, None);
+    for arrival in 0.. {
+        let message = client.receive();
+        if message["id"] == json!(completion) {
+            assert!(message["result"]["items"].is_array(), "{message}");
+            answered = Some(arrival);
+        } else if message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["version"] == 2
+        {
+            assert!(
+                !message["params"]["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+                "{message}"
+            );
+            diagnosed = Some(arrival);
+        }
+        if answered.is_some() && diagnosed.is_some() {
+            break;
+        }
+    }
+    assert!(answered < diagnosed, "{answered:?} {diagnosed:?}");
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

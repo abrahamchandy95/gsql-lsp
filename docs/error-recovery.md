@@ -23,6 +23,7 @@ When a statement fails to parse, `gsql-lsp` executes candidate repairs in sequen
 - **Quick Fixes:** Offers up to 3 viable alternatives. Single-token guess repairs are never applied automatically via `source.fixAll`.
 - **Cascade Suppression:** Suppresses secondary semantic errors (such as undeclared identifiers) within misparsed regions until syntax is valid.
 - **Latency Bounds:** Execution is capped by a strict 60 ms deadline per document.
+- **Typing First:** The search runs once the client has been silent for 120 ms, and stops when the next message arrives. Until then, requests about the text (completion, signature help, semantic tokens) are answered without it, and the diagnostics of the last pause stay.
 
 ---
 

@@ -5,16 +5,19 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tree_sitter::Parser;
 
-use crate::analysis::{self, Analysis};
+use crate::analysis::Analysis;
 use crate::document::Document;
-use crate::features::{self, Config, Snapshot};
+use crate::features::{self, Config, Snapshot, autocorrect};
 use crate::lsp::markup::ClientFormats;
 use crate::lsp::transport::{Message, read_message, write_message};
 use crate::lsp::types::*;
@@ -30,9 +33,56 @@ enum Event {
     Eof,
 }
 
+/// How long the client has to be silent before an edit that leaves syntax
+/// errors is analyzed completely (see `Server::settle`): longer than the gap
+/// between two keys of a word, shorter than a pause to think.
+const SETTLE_DELAY: Duration = Duration::from_millis(120);
+
+/// How many times in a row the complete analysis of the same text gives way to
+/// input before it runs to the end whatever arrives.
+const MAX_GIVE_WAYS: u8 = 4;
+
+/// Requests answered from the text of a document and its analysis alone:
+/// they need neither its diagnostics nor the positions that the workspace
+/// index holds, so they do not wait for the complete analysis of an edit
+/// (see `Server::settle`). An editor sends them with every key.
+fn needs_only_the_text(method: &str) -> bool {
+    matches!(
+        method,
+        "textDocument/completion"
+            | "textDocument/signatureHelp"
+            | "textDocument/semanticTokens/full"
+            | "textDocument/semanticTokens/range"
+            | "textDocument/inlayHint"
+            | "textDocument/documentSymbol"
+            | "textDocument/foldingRange"
+            | "textDocument/selectionRange"
+            | "textDocument/documentLink"
+            | "textDocument/formatting"
+            | "textDocument/rangeFormatting"
+            | "shutdown"
+    )
+}
+
+/// Notifications that change what the documents are analyzed against (the
+/// other files, the settings) or that take a document away: an edit made
+/// before them is analyzed completely first.
+fn changes_what_is_analyzed(method: &str) -> bool {
+    matches!(
+        method,
+        "textDocument/didOpen"
+            | "textDocument/didClose"
+            | "workspace/didChangeWatchedFiles"
+            | "workspace/didChangeConfiguration"
+            | "workspace/didChangeWorkspaceFolders"
+    )
+}
+
 struct OpenDocument {
     document: Document,
     analysis: Analysis,
+    /// Whether `analysis` is of the text as it is now.
+    analyzed: bool,
     /// The diagnostics last published, with the document version they are for.
     diagnostics: Option<(i32, Vec<Diagnostic>)>,
     /// A hash of the semantic tokens the client has for the text as it is now:
@@ -41,6 +91,20 @@ struct OpenDocument {
     tokens_sent: Option<u64>,
     /// The loose project folder last indexed for the document.
     loose_dir: Option<PathBuf>,
+}
+
+impl OpenDocument {
+    /// Brings the analysis up to date with the text.
+    fn analyze(&mut self, workspace: &Workspace) {
+        if !self.analyzed {
+            self.analysis = Analysis::from_tree(
+                &self.document.tree,
+                self.document.text(),
+                Some(workspace),
+            );
+            self.analyzed = true;
+        }
+    }
 }
 
 struct RequestError {
@@ -78,8 +142,17 @@ pub struct Server<W: Write> {
     initialized: bool,
     shutdown_requested: bool,
     next_request_id: u64,
-    /// Open documents edited but not yet re-analyzed.
+    /// Open documents edited and not yet analyzed completely (see `settle`).
     changed: Vec<String>,
+    /// Open documents whose diagnostics are to be published again: a search
+    /// for typos gave way to input while they were worked out.
+    unpublished: Vec<String>,
+    /// When a document was last edited.
+    edited: Instant,
+    /// How many messages of the client were taken from the queue.
+    taken: u64,
+    /// How many times in a row `settle` gave way to input.
+    gave_way: u8,
     /// Folders of files opened outside every workspace folder, already searched for a schema.
     loose_dirs: HashSet<PathBuf>,
 }
@@ -88,11 +161,18 @@ pub struct Server<W: Write> {
 pub fn run(reader: impl BufRead + Send + 'static, writer: impl Write) -> i32 {
     let (sender, receiver) = mpsc::channel();
     let reader_sender = sender.clone();
+    // How many messages were read: more than the server has taken from the
+    // queue means that one waits, and what the server does ahead of the
+    // input gives way to it (see `Server::settle`).
+    let sent = Arc::new(AtomicU64::new(0));
+    let read = sent.clone();
     thread::spawn(move || {
         let mut reader = reader;
         loop {
             match read_message(&mut reader) {
                 Ok(Some(message)) => {
+                    // (Counted first: no message is in the queue uncounted.)
+                    read.fetch_add(1, Ordering::SeqCst);
                     if reader_sender
                         .send(Event::Message(message))
                         .is_err()
@@ -117,14 +197,35 @@ pub fn run(reader: impl BufRead + Send + 'static, writer: impl Write) -> i32 {
     let mut server = Server::new(writer, sender);
     let mut stopping = false;
     while !stopping {
-        let Ok(first) = receiver.recv() else { break };
-        // Everything already waiting is handled in one go, so that a burst
-        // of edits is analyzed and published once, not once per keystroke.
+        let first = match server.settle_in() {
+            None => match receiver.recv() {
+                Ok(event) => event,
+                Err(_) => break,
+            },
+            // An edit is still to be analyzed completely: once the client
+            // has been silent for this long.
+            Some(pause) => match receiver.recv_timeout(pause) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => {
+                    if server.settle(&sent) {
+                        continue;
+                    }
+                    // It gave way to a message that was read: that one first.
+                    match receiver.recv() {
+                        Ok(event) => event,
+                        Err(_) => break,
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
+        // Everything already waiting is handled in one go.
         let mut batch = vec![first];
         batch.extend(receiver.try_iter());
         for event in batch {
             match event {
                 Event::Message(message) => {
+                    server.taken += 1;
                     if let Some(code) = server.handle(message) {
                         return code;
                     }
@@ -139,7 +240,6 @@ pub fn run(reader: impl BufRead + Send + 'static, writer: impl Write) -> i32 {
                 }
             }
         }
-        server.flush_changes();
     }
     if server.shutdown_requested { 0 } else { 1 }
 }
@@ -173,6 +273,10 @@ impl<W: Write> Server<W> {
             shutdown_requested: false,
             next_request_id: 1,
             changed: Vec::new(),
+            unpublished: Vec::new(),
+            edited: Instant::now(),
+            taken: 0,
+            gave_way: 0,
             loose_dirs: HashSet::new(),
         }
     }
@@ -200,19 +304,101 @@ impl<W: Write> Server<W> {
         });
     }
 
-    /// Re-analyzes and republishes the documents edited since the last time.
+    /// Completes the analysis of the documents edited since the last time, and
+    /// publishes the diagnostics that are still due. It stops where a search
+    /// for typos gave way to input (only in `settle`): the rest stays as it is.
     fn flush_changes(&mut self) {
-        for uri in std::mem::take(&mut self.changed) {
-            self.reanalyze(&uri);
+        let mut changed = std::mem::take(&mut self.changed).into_iter();
+        while let Some(uri) = changed.next() {
+            if !self.reanalyze(&uri) {
+                self.changed.push(uri);
+                self.changed.extend(changed);
+                return;
+            }
+        }
+        let mut unpublished =
+            std::mem::take(&mut self.unpublished).into_iter();
+        while let Some(uri) = unpublished.next() {
+            if !self.publish(&uri) {
+                push_unique(&mut self.unpublished, uri);
+                for uri in unpublished {
+                    push_unique(&mut self.unpublished, uri);
+                }
+                return;
+            }
+        }
+    }
+
+    /// How long to wait for more input before the edited documents are
+    /// analyzed completely (see `settle`); `None` when nothing is left to do.
+    fn settle_in(&self) -> Option<Duration> {
+        let mut pending = self.changed.iter().chain(&self.unpublished);
+        let broken = |uri: &String| {
+            self.documents.get(uri).is_some_and(|open| {
+                open.document.tree.root_node().has_error()
+            })
+        };
+        let first = pending.next()?;
+        Some(if broken(first) || pending.any(broken) {
+            (self.edited + SETTLE_DELAY)
+                .saturating_duration_since(Instant::now())
+        } else {
+            // A text that parses takes a few milliseconds: at once.
+            Duration::ZERO
+        })
+    }
+
+    /// Analyzes the edited documents completely, ahead of the input: the
+    /// client is silent. Until then a request about a text was answered from
+    /// its analysis alone (see `needs_only_the_text`): for a statement that is
+    /// half typed, the search for typos takes many times as long as the rest,
+    /// and the next key makes its result worthless. So the search also gives
+    /// way to the next message (`sent` counts those read): what was begun is
+    /// then dropped and done again at the next pause, and after
+    /// `MAX_GIVE_WAYS` times in a row it runs to the end. False when it gave
+    /// way.
+    fn settle(&mut self, sent: &Arc<AtomicU64>) -> bool {
+        let giving_way = (self.gave_way < MAX_GIVE_WAYS).then(|| {
+            let (sent, taken) = (sent.clone(), self.taken);
+            autocorrect::GiveWay::to(move || {
+                sent.load(Ordering::SeqCst) != taken
+            })
+        });
+        self.flush_changes();
+        drop(giving_way);
+        let done = self.changed.is_empty() && self.unpublished.is_empty();
+        self.gave_way = if done { 0 } else { self.gave_way + 1 };
+        done
+    }
+
+    /// Brings the analysis of the edited documents up to date with their text,
+    /// and nothing else (see `settle`).
+    fn refresh(&mut self) {
+        for uri in &self.changed {
+            if let Some(open) = self.documents.get_mut(uri) {
+                open.analyze(&self.workspace);
+            }
         }
     }
 
     /// Handles one message; returns an exit code when the server should stop.
     fn handle(&mut self, message: Message) -> Option<i32> {
-        // Edits are analyzed lazily (see `run`), but anything else sees them.
-        let is_edit = matches!(&message, Message::Notification { method, .. } if method == "textDocument/didChange");
-        if !is_edit {
-            self.flush_changes();
+        // An edit is analyzed completely once the client is silent (see
+        // `settle`), or before a message that needs all of it.
+        match &message {
+            Message::Request { method, .. } => {
+                if needs_only_the_text(method) {
+                    self.refresh();
+                } else {
+                    self.flush_changes();
+                }
+            }
+            Message::Notification { method, .. }
+                if changes_what_is_analyzed(method) =>
+            {
+                self.flush_changes();
+            }
+            _ => {}
         }
         match message {
             Message::Request { id, method, params } => {
@@ -452,6 +638,7 @@ impl<W: Write> Server<W> {
                     OpenDocument {
                         document,
                         analysis: Analysis::default(),
+                        analyzed: false,
                         diagnostics: None,
                         tokens_sent: None,
                         loose_dir: None,
@@ -475,8 +662,11 @@ impl<W: Write> Server<W> {
                     self.encoding,
                     &mut self.parser,
                 );
+                open.analyzed = false;
                 // The client asks for the tokens of the new text by itself.
                 open.tokens_sent = None;
+                self.edited = Instant::now();
+                self.gave_way = 0;
                 push_unique(&mut self.changed, uri);
             }
             "textDocument/didClose" => {
@@ -798,20 +988,18 @@ impl<W: Write> Server<W> {
             .unwrap_or_default()
     }
 
-    /// Re-analyzes an open document, updates its workspace index entry and
-    /// republishes diagnostics: for every open document when the file's
-    /// workspace-level declarations changed.
-    fn reanalyze(&mut self, uri: &str) {
+    /// Analyzes an open document completely: updates its workspace index
+    /// entry and republishes diagnostics, for every open document when the
+    /// file's workspace-level declarations changed. False when the search for
+    /// typos gave way to input (see `settle`): the index entry and the
+    /// published diagnostics are then as they were.
+    fn reanalyze(&mut self, uri: &str) -> bool {
         let before = self.declarations(uri);
         let Some(open) = self.documents.get_mut(uri) else {
-            return;
+            return true;
         };
+        open.analyze(&self.workspace);
         let document = &open.document;
-        open.analysis = analysis::Analysis::from_tree(
-            &document.tree,
-            document.text(),
-            Some(&self.workspace),
-        );
         let index = FileIndex::of_document(
             &document.uri,
             &document.tree,
@@ -820,12 +1008,16 @@ impl<W: Write> Server<W> {
             self.encoding,
             Some(&self.workspace),
         );
+        if autocorrect::gave_way() {
+            return false;
+        }
         self.workspace.update(index);
         if self.declarations(uri) != before {
             self.publish_all();
-        } else {
-            self.publish(uri);
+        } else if !self.publish(uri) {
+            push_unique(&mut self.unpublished, uri.to_string());
         }
+        true
     }
 
     /// Republishes diagnostics for every open document and asks the client to
@@ -833,7 +1025,12 @@ impl<W: Write> Server<W> {
     fn publish_all(&mut self) {
         let uris: Vec<String> = self.documents.keys().cloned().collect();
         // Aliases take vertex types from the schema's edges: analyze again.
-        for open in self.documents.values_mut() {
+        // (Not a text that is still to be analyzed: see `publish`.)
+        for open in self
+            .documents
+            .values_mut()
+            .filter(|open| open.analyzed)
+        {
             let document = &open.document;
             open.analysis.schema_changed(
                 &document.tree,
@@ -841,8 +1038,14 @@ impl<W: Write> Server<W> {
                 &self.workspace,
             );
         }
+        // Once a search for typos gave way to input (see `settle`), the rest
+        // waits for the next pause as well.
+        let mut gave_way = false;
         for uri in uris {
-            self.publish(&uri);
+            if gave_way || !self.publish(&uri) {
+                gave_way = true;
+                push_unique(&mut self.unpublished, uri);
+            }
         }
         if self.documents.is_empty() {
             return;
@@ -897,9 +1100,20 @@ impl<W: Write> Server<W> {
         Ok(data)
     }
 
-    fn publish(&mut self, uri: &str) {
+    /// Publishes the diagnostics of a document. False when a search for typos
+    /// gave way to input (see `settle`): nothing was published.
+    fn publish(&mut self, uri: &str) -> bool {
+        // An edited text that is still to be analyzed gets its diagnostics
+        // from `reanalyze`: its analysis is of the text before the edit.
+        if self
+            .documents
+            .get(uri)
+            .is_some_and(|open| !open.analyzed)
+        {
+            return true;
+        }
         let Ok(snapshot) = self.snapshot(uri) else {
-            return;
+            return true;
         };
         // (A panic in one check must not take the server down, as in a request.)
         let diagnostics = match catch_unwind(AssertUnwindSafe(|| {
@@ -914,8 +1128,11 @@ impl<W: Write> Server<W> {
                 Vec::new()
             }
         };
+        if autocorrect::gave_way() {
+            return false;
+        }
         let Some(open) = self.documents.get_mut(uri) else {
-            return;
+            return true;
         };
         let version = open.document.version;
         let params = json!({
@@ -924,7 +1141,9 @@ impl<W: Write> Server<W> {
             "diagnostics": diagnostics,
         });
         open.diagnostics = Some((version, diagnostics));
+        self.unpublished.retain(|other| other != uri);
         self.notify("textDocument/publishDiagnostics", params);
+        true
     }
 
     /// The diagnostics of a document: those last published, when they are
@@ -1227,5 +1446,216 @@ impl<W: Write> Server<W> {
                 message: format!("unsupported method {method}"),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    const URI: &str = "file:///nonexistent-gsql-lsp-test/q.gsql";
+    const QUERY: &str =
+        "CREATE QUERY q(INT x) {\n  INT total = x;\n  PRINT total;\n}\n";
+
+    /// A server and the count of the messages read for it, as in `run`.
+    struct Session {
+        server: Server<Vec<u8>>,
+        sent: Arc<AtomicU64>,
+    }
+
+    impl Session {
+        /// With `QUERY` open, and its diagnostics published.
+        fn new() -> Session {
+            let (events, _) = mpsc::channel();
+            let mut session = Session {
+                server: Server::new(Vec::new(), events),
+                sent: Arc::new(AtomicU64::new(0)),
+            };
+            session
+                .take(request("initialize", json!({ "capabilities": {} })));
+            session.take(notification("initialized", json!({})));
+            let document = json!({ "uri": URI, "languageId": "gsql", "version": 1, "text": QUERY });
+            session.take(notification(
+                "textDocument/didOpen",
+                json!({ "textDocument": document }),
+            ));
+            assert_eq!(published(&session.written()), [(1, 0)]);
+            session
+        }
+
+        /// A message arrives and the server handles it.
+        fn take(&mut self, message: Message) {
+            self.arrives();
+            self.server.taken += 1;
+            assert_eq!(self.server.handle(message), None);
+        }
+
+        /// A message arrives that the server has not taken from the queue yet.
+        fn arrives(&mut self) {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn edit(&mut self, version: i32, text: &str) {
+            let document = json!({ "uri": URI, "version": version });
+            self.take(notification(
+                "textDocument/didChange",
+                json!({ "textDocument": document, "contentChanges": [{ "text": text }] }),
+            ));
+        }
+
+        /// The client is silent for long enough. False when the analysis gave way.
+        fn settle(&mut self) -> bool {
+            self.server.settle(&self.sent)
+        }
+
+        /// The messages the server has written since this was last asked.
+        fn written(&mut self) -> Vec<Message> {
+            let mut bytes =
+                Cursor::new(std::mem::take(&mut self.server.writer));
+            let mut messages = Vec::new();
+            while let Some(message) = read_message(&mut bytes).unwrap() {
+                messages.push(message);
+            }
+            messages
+        }
+    }
+
+    fn request(method: &str, params: Value) -> Message {
+        Message::Request {
+            id: json!(method),
+            method: method.to_string(),
+            params,
+        }
+    }
+
+    fn notification(method: &str, params: Value) -> Message {
+        Message::Notification {
+            method: method.to_string(),
+            params,
+        }
+    }
+
+    /// The version and the number of diagnostics of each publication.
+    fn published(messages: &[Message]) -> Vec<(i64, usize)> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Notification { method, params }
+                    if method == "textDocument/publishDiagnostics" =>
+                {
+                    Some((
+                        params["version"].as_i64().unwrap(),
+                        params["diagnostics"]
+                            .as_array()
+                            .unwrap()
+                            .len(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The result of the response among `messages`.
+    fn result(messages: &[Message]) -> &Value {
+        messages
+            .iter()
+            .find_map(|message| match message {
+                Message::Response { result, .. } => result.as_ref(),
+                _ => None,
+            })
+            .expect("a response")
+    }
+
+    /// `QUERY` with a variable more, and a statement that is half typed.
+    fn half_typed() -> String {
+        QUERY.replace("PRINT total;", "INT other = 1;\n  PRINT")
+    }
+
+    #[test]
+    fn a_request_about_the_text_does_not_wait_for_the_whole_analysis() {
+        let mut session = Session::new();
+        session.edit(2, &half_typed());
+        let position = json!({ "line": 3, "character": 7 });
+        session.take(request(
+            "textDocument/completion",
+            json!({ "textDocument": { "uri": URI }, "position": position }),
+        ));
+        let messages = session.written();
+        // Answered from the text as it is now, with nothing published yet.
+        let labels: Vec<&str> = result(&messages)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["label"].as_str())
+            .collect();
+        assert!(labels.contains(&"other"), "{labels:?}");
+        assert_eq!(published(&messages), []);
+        assert_eq!(session.server.changed, [URI]);
+        let pause = session.server.settle_in();
+        assert!(pause.is_some_and(|pause| !pause.is_zero()), "{pause:?}");
+        // The client is silent: the rest follows.
+        assert!(session.settle());
+        let publications = published(&session.written());
+        assert_eq!(publications.len(), 1, "{publications:?}");
+        assert_eq!(publications[0].0, 2);
+        assert!(publications[0].1 > 0);
+        assert_eq!(session.server.settle_in(), None);
+    }
+
+    #[test]
+    fn a_text_that_parses_is_analyzed_as_soon_as_the_client_is_silent() {
+        let mut session = Session::new();
+        assert_eq!(session.server.settle_in(), None);
+        session.edit(2, &QUERY.replace("total = x", "total = x + 1"));
+        assert_eq!(session.server.settle_in(), Some(Duration::ZERO));
+        assert!(session.settle());
+        assert_eq!(published(&session.written()), [(2, 0)]);
+    }
+
+    #[test]
+    fn a_request_that_reads_the_index_waits_for_the_whole_analysis() {
+        let mut session = Session::new();
+        let text = format!(
+            "{}CREATE QUERY added() {{\n  PRINT 1\n}}\n",
+            half_typed()
+        );
+        session.edit(2, &text);
+        session
+            .take(request("workspace/symbol", json!({ "query": "added" })));
+        let messages = session.written();
+        // The diagnostics of the edit first, then an answer that knows of it.
+        assert_eq!(published(&messages).len(), 1, "{messages:?}");
+        assert!(matches!(messages.last(), Some(Message::Response { .. })));
+        assert_eq!(result(&messages)[0]["name"], "added");
+        assert_eq!(session.server.settle_in(), None);
+    }
+
+    #[test]
+    fn the_analysis_ahead_of_the_input_gives_way_to_it() {
+        let mut session = Session::new();
+        session.edit(2, &half_typed());
+        session.arrives();
+        for _ in 0..MAX_GIVE_WAYS {
+            assert!(!session.settle());
+            assert_eq!(published(&session.written()), []);
+            assert_eq!(session.server.changed, [URI]);
+        }
+        // It cannot be put off for ever.
+        assert!(session.settle());
+        assert_eq!(published(&session.written()).len(), 1);
+        assert_eq!(session.server.settle_in(), None);
+        // The message that waited is taken; each edit starts the count again.
+        session.server.taken += 1;
+        session.edit(3, &half_typed().replace("other", "another"));
+        session.arrives();
+        assert!(!session.settle());
+        assert_eq!(published(&session.written()), []);
+        assert_eq!(session.server.changed, [URI]);
+        session.server.taken += 1;
+        assert!(session.settle());
+        assert_eq!(published(&session.written()).len(), 1);
     }
 }
