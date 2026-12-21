@@ -42,6 +42,7 @@ neovim-test: build
 	GSQL_LSP_BIN=$(GSQL_LSP_BIN) nvim --headless --clean -u NONE -l editors/neovim/test/e2e.lua
 	GSQL_LSP_BIN=$(GSQL_LSP_BIN) nvim --headless --clean -u NONE -l editors/neovim/test/capabilities.lua
 	GSQL_LSP_BIN=$(GSQL_LSP_BIN) nvim --headless --clean -u NONE -l editors/neovim/test/install.lua
+	GSQL_LSP_BIN=$(GSQL_LSP_BIN) nvim --headless --clean -u NONE -l editors/neovim/test/colors.lua
 	nvim --headless --clean -u NONE -l editors/neovim/test/layout.lua   # LAZY_NVIM=<lazy.nvim dir> adds a real lazy.nvim run
 
 packaging-test: build

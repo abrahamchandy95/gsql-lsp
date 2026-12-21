@@ -1,7 +1,7 @@
 CREATE DIRECTED EDGE Follows (FROM Person, TO Person, since DATETIME) WITH REVERSE_EDGE="followed_by"
   ^DIRECTED keyword.modifier
   ^EDGE keyword
-  ^Follows type.definition
+  ^Follows type.edge
   ^Person type
   ^since variable.member
   ^DATETIME type.builtin
@@ -14,6 +14,8 @@ CREATE LOADING JOB load FOR GRAPH Social {
   ^$0 variable.builtin
   ^_ character.special
   ^SEPARATOR property
+  LOAD f TO EDGE Follows VALUES ($0, $1, _);
+  ^Follows type.edge
 }
 RUN QUERY pr("x")
   ^RUN keyword

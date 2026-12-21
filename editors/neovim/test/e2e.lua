@@ -8,6 +8,9 @@ local plugin_dir =
 vim.opt.rtp:prepend(plugin_dir)
 vim.cmd("runtime! ftdetect/gsql.lua")
 vim.cmd("runtime! plugin/gsql.lua")
+-- Nothing of this run stays in the cache of the person who runs it: the plugin
+-- keeps the colors of opened files there (lua/gsql/colors.lua).
+vim.env.XDG_CACHE_HOME = vim.fn.tempname()
 
 local failures = 0
 local function check(condition, message)
@@ -149,6 +152,122 @@ check(
   #tokens > 0 and tokens[1].opts.hl_group:find("parameter", 1, true),
   "semantic token marks `p` as a parameter"
 )
+
+-- The colors of GSQL's own names (plugin/gsql.lua): accumulators and edge types
+-- have a group each, which tree-sitter and the server both lead to.
+local function link_of(name)
+  return vim.api.nvim_get_hl(0, { name = name }).link
+end
+local function captures_at(line, word)
+  local col = vim.api.nvim_buf_get_lines(buf, line, line + 1, false)[1]:find(word, 1, true) - 1
+  local names = {}
+  for _, capture in ipairs(vim.treesitter.get_captures_at_pos(buf, line, col)) do
+    names[#names + 1] = capture.capture
+  end
+  return names, col
+end
+local function server_groups_at(line, col)
+  local groups = {}
+  for _, mark in ipairs(vim.inspect_pos(buf, line, col).semantic_tokens) do
+    groups[#groups + 1] = mark.opts.hl_group
+  end
+  return groups
+end
+check(
+  link_of("GsqlAccumulator") == "@lsp.type.enumMember" and link_of("GsqlEdgeType") == "@label",
+  "accumulators and edge types have a group each, linked to the color scheme"
+)
+local captures, column = captures_at(1, "@@count")
+check(
+  captures[#captures] == "variable.member.accumulator"
+    and link_of("@variable.member.accumulator.gsql") == "GsqlAccumulator",
+  "tree-sitter leads an accumulator to its group: " .. vim.inspect(captures)
+)
+check(
+  vim.tbl_contains(server_groups_at(1, column), "@lsp.typemod.variable.static.gsql")
+    and link_of("@lsp.typemod.variable.static.gsql") == "GsqlAccumulator"
+    and link_of("@lsp.typemod.property.static.gsql") == "GsqlAccumulator",
+  "... and so does the server: " .. vim.inspect(server_groups_at(1, column))
+)
+captures, column = captures_at(3, "Friendship")
+check(
+  captures[#captures] == "type.edge" and link_of("@type.edge.gsql") == "GsqlEdgeType",
+  "tree-sitter leads an edge type to its group: " .. vim.inspect(captures)
+)
+check(
+  vim.tbl_contains(server_groups_at(3, column), "@lsp.type.struct.gsql")
+    and link_of("@lsp.type.struct.gsql") == "GsqlEdgeType",
+  "... and so does the server: " .. vim.inspect(server_groups_at(3, column))
+)
+-- The vertex sets of a query, which the server marks: bold, in the color of a
+-- variable, also after FROM, where tree-sitter takes one for a type.
+local function color_of(name)
+  return vim.api.nvim_get_hl(0, { name = name, link = false }).fg
+end
+local function vertex_set_look()
+  return vim.api.nvim_get_hl(0, { name = "GsqlVertexSet" })
+end
+captures, column = captures_at(3, "Start")
+check(
+  captures[#captures] == "type"
+    and vim.tbl_contains(server_groups_at(3, column), "@lsp.typemod.variable.vertexSet.gsql")
+    and link_of("@lsp.typemod.variable.vertexSet.gsql") == "GsqlVertexSet",
+  "the server marks a vertex set after FROM, a type to tree-sitter: "
+    .. vim.inspect(server_groups_at(3, column))
+)
+check(
+  vertex_set_look().bold == true
+    and vertex_set_look().fg ~= nil
+    and vertex_set_look().fg == (color_of("@variable") or color_of("Normal")),
+  "... and it is bold, in the color of a variable: " .. vim.inspect(vertex_set_look())
+)
+captures, column = captures_at(2, "Start")
+check(
+  vim.tbl_contains(server_groups_at(2, column), "@lsp.typemod.variable.vertexSet.gsql"),
+  "... also where it is declared"
+)
+local _, alias = captures_at(3, ":s")
+check(
+  #server_groups_at(3, alias + 1) > 0
+    and not vim.tbl_contains(server_groups_at(3, alias + 1), "@lsp.typemod.variable.vertexSet.gsql")
+    and next(vim.api.nvim_get_hl(0, { name = "@lsp.type.variable.gsql" })) == nil,
+  "... and no other variable is: " .. vim.inspect(server_groups_at(3, alias + 1))
+)
+check(
+  link_of("@lsp.typemod.type.defaultLibrary.gsql") == "@type.builtin",
+  "the server's built-in types are colored as tree-sitter colors them"
+)
+-- A color scheme clears the highlighting when it loads; default links come back.
+local before = vertex_set_look().fg
+vim.cmd("colorscheme habamax")
+check(
+  link_of("GsqlAccumulator") == "@lsp.type.enumMember"
+    and link_of("@lsp.type.struct.gsql") == "GsqlEdgeType",
+  "the groups are still linked after a color scheme loads"
+)
+check(
+  vertex_set_look().bold == true
+    and vertex_set_look().fg == (color_of("@variable") or color_of("Normal"))
+    and vertex_set_look().fg ~= before,
+  "... and a vertex set takes the variable color of the new scheme: "
+    .. vim.inspect(vertex_set_look())
+)
+vim.api.nvim_set_hl(0, "GsqlVertexSet", { fg = "#00ff00" })
+vim.api.nvim_exec_autocmds("ColorScheme", { modeline = false })
+check(
+  vertex_set_look().fg == 0x00ff00 and vertex_set_look().bold == nil,
+  "... unless you gave vertex sets a look of your own"
+)
+-- Your own color for a group stays when the plugin's file is sourced (again).
+vim.api.nvim_set_hl(0, "GsqlEdgeType", { fg = "#ff0000" })
+vim.g.loaded_gsql = nil
+vim.cmd("runtime! plugin/gsql.lua")
+check(
+  link_of("GsqlEdgeType") == nil
+    and vim.api.nvim_get_hl(0, { name = "GsqlEdgeType" }).fg == 0xff0000,
+  "a color of your own for a group is kept"
+)
+vim.cmd("colorscheme default")
 
 -- Formatting re-indents the misplaced PRINT line (using the buffer's indent options).
 vim.bo[buf].expandtab = true

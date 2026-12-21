@@ -18,6 +18,7 @@ local is_windows = vim.fn.has("win32") == 1
 ---@field lsp? boolean|vim.lsp.Config  Set to false to skip the language server, or a table to extend its config.
 ---@field cmd? string[]               Command that starts gsql-lsp (default: found on $PATH or installed by :GsqlInstall).
 ---@field parser? boolean             Set to false to not build the tree-sitter parser automatically.
+---@field remember_colors? boolean    Set to false to not paint a file in the colors the server gave it last time while the server starts.
 ---@field version? string             Release that :GsqlInstall downloads: 'latest' (default) or a tag such as 'v0.1.0'.
 ---@field install? false|'prompt'|'auto'  What to do when no server is found: nothing, ask, or install. Default: print a hint once.
 
@@ -764,6 +765,9 @@ function M.setup(opts)
   M.register_nvim_treesitter()
   if opts.parser ~= false then
     M.ensure_parser()
+  end
+  if opts.remember_colors ~= false then
+    require("gsql.colors").setup()
   end
 
   -- Checks that need a GSQL buffer, so they do not run on every Neovim start.

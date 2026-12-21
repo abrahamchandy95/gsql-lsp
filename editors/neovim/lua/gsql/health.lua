@@ -77,6 +77,14 @@ function M.check()
     end
   end
 
+  -- The colors that are painted before the server answers.
+  local colors = require('gsql.colors')
+  if colors.enabled then
+    health.ok(('colors of the server are remembered for the next start: %d file(s) in %s'):format(colors.count(), colors.dir))
+  else
+    health.info('colors of the server are not remembered (remember_colors = false, or setup() was not called)')
+  end
+
   -- The buffer you are in (run :checkhealth gsql from a .gsql buffer).
   local buf = vim.fn.bufnr('#') > 0 and vim.bo[vim.fn.bufnr('#')].filetype == 'gsql' and vim.fn.bufnr('#') or nil
   for _, candidate in ipairs(vim.api.nvim_list_bufs()) do

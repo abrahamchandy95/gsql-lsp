@@ -34,6 +34,7 @@ opts = {
   version = 'latest',             -- Target release tag for :GsqlInstall
   install = nil,                  -- Missing server: nil (hint), 'auto', 'prompt', or false
   parser = true,                  -- Automatically compile tree-sitter parser
+  remember_colors = true,         -- Paint a file in the server's colors from the first frame (see below)
   lsp = {                         -- Extend vim.lsp.config / pass server settings
     settings = {
       gsql = {
@@ -44,6 +45,40 @@ opts = {
   },
 }
 ```
+
+## Colors
+
+Tree-sitter colors a file at once, and the language server then colors names by what they are. Both use the groups of your color scheme. Three kinds of names that are GSQL's own have a group each:
+
+| Kind of name                            | Group             | Default                              |
+| --------------------------------------- | ----------------- | ------------------------------------ |
+| Accumulators (`@@total`, `@score`)      | `GsqlAccumulator` | link to `@lsp.type.enumMember`       |
+| Edge types (`Friendship`)               | `GsqlEdgeType`    | link to `@label`                     |
+| Vertex sets (`Friends = SELECT ...`)    | `GsqlVertexSet`   | bold, in the color of `@variable`    |
+
+Give any of them a look of your own:
+
+```lua
+vim.api.nvim_set_hl(0, 'GsqlAccumulator', { link = 'Special' })
+vim.api.nvim_set_hl(0, 'GsqlEdgeType', { fg = '#74c7ec' })
+vim.api.nvim_set_hl(0, 'GsqlVertexSet', { link = '@variable' }) -- not bold
+```
+
+- **Vertex sets** are marked by the server (a gsql-lsp newer than 1.0.6), also after `FROM`, where Tree-sitter cannot tell one from a vertex type. With an older server they look like any variable.
+- **Built-in types** (`INT`, `SumAccum`) take the color of `@type.builtin`, apart from the vertex and tuple types of your schema.
+
+All of these are defaults on groups that end in `.gsql`, set in `plugin/gsql.lua`: a color scheme that styles one, or a `:highlight` of your own, takes its place.
+
+## Colors From the First Frame
+
+The language server colors names by what they are (a parameter, a vertex type, an accumulator), but its answer arrives after Neovim has drawn the file. Without help, a file shows in the colors of Tree-sitter first and changes a moment later.
+
+The plugin remembers the colors the server gave a file, and paints them the next time the same text is opened, until the server answers. If nothing changed, nothing changes on screen.
+
+- **What it covers**: a file you have opened before with the server running, whose text is the same as then.
+- **What it does not**: a file opened for the first time, or changed outside Neovim. Those are drawn as before.
+- **What is kept**: a hash of the text and the place and kind of each colored word, in `stdpath('cache')/gsql/colors` (at most 300 files). No text of your files is kept, and the folder can be deleted at any time.
+- **Turn it off** with `remember_colors = false`.
 
 ## Formatting & Style
 

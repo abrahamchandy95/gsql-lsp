@@ -10,6 +10,9 @@
 -- lazy.nvim, in a child Neovim with private XDG directories.
 
 local repo = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p:h:h:h:h')
+-- Nothing of this run stays in the cache of the person who runs it: the plugin
+-- keeps the colors of opened files there (lua/gsql/colors.lua).
+vim.env.XDG_CACHE_HOME = vim.fn.tempname()
 
 local failures = 0
 local function check(condition, message)

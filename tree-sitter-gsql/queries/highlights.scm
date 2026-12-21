@@ -1,4 +1,8 @@
-; GSQL highlights, using nvim-treesitter capture names.
+; GSQL highlights, using nvim-treesitter capture names, and two of GSQL's own
+; below them: an accumulator is a `variable.member.accumulator` and the name of
+; an edge type a `type.edge`. Neovim falls back to the capture above them when
+; nothing styles them, and the Neovim plugin gives them the colors of its
+; GsqlAccumulator and GsqlEdgeType groups.
 ;
 ; Patterns are ordered from general to specific: later patterns take
 ; precedence (Neovim, Helix and tree-sitter-highlight agree on this).
@@ -271,7 +275,7 @@
   type: (identifier) @type)
 
 (edge_type
-  type: (identifier) @type)
+  type: (identifier) @type.edge)
 
 ; Schema definitions
 ; ------------------
@@ -280,13 +284,13 @@
   name: (identifier) @type.definition)
 
 (edge_definition
-  name: (identifier) @type.definition)
+  name: (identifier) @type.edge)
 
 (typedef_statement
   name: (identifier) @type.definition)
 
 (virtual_edge_declaration
-  name: (identifier) @type.definition)
+  name: (identifier) @type.edge)
 
 (graph_definition
   name: (identifier) @module)
@@ -511,7 +515,7 @@
 [
   (global_accumulator)
   (local_accumulator)
-] @variable.member
+] @variable.member.accumulator
 
 ; Patterns
 ; --------
@@ -523,13 +527,13 @@
   (identifier) @type)
 
 (edge_atom
-  name: (identifier) @type)
+  name: (identifier) @type.edge)
 
 (node_pattern
   type: (identifier) @type)
 
 (relationship_detail
-  type: (identifier) @type)
+  type: (identifier) @type.edge)
 
 (vertex_set_declaration
   type: (identifier) @type)
@@ -546,6 +550,10 @@
 
 (load_destination
   target: (identifier) @type)
+
+(load_destination
+  kind: "EDGE"
+  target: (identifier) @type.edge)
 
 (load_destination
   attribute: (identifier) @variable.member)

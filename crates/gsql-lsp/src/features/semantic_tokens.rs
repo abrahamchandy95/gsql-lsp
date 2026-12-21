@@ -26,12 +26,17 @@ pub const TOKEN_TYPES: &[&str] = &[
     "operator",
 ];
 
+/// The modifiers of the LSP specification that the server uses, and one of
+/// GSQL's own: `vertexSet` marks the vertex sets of a query (`Friends` in
+/// `Friends = SELECT ...` and in `FROM Friends:f`), which are variables like
+/// any other to an editor that does not know the modifier.
 pub const TOKEN_MODIFIERS: &[&str] = &[
     "declaration",
     "readonly",
     "static",
     "defaultLibrary",
     "modification",
+    "vertexSet",
 ];
 
 mod ty {
@@ -57,6 +62,7 @@ mod modifier {
     pub const STATIC: u32 = 1 << 2;
     pub const DEFAULT_LIBRARY: u32 = 1 << 3;
     pub const MODIFICATION: u32 = 1 << 4;
+    pub const VERTEX_SET: u32 = 1 << 5;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,8 +85,8 @@ fn kind_token(kind: SymbolKind) -> (u32, u32) {
         K::Alias | K::LoopVariable => (ty::VARIABLE, modifier::READONLY),
         K::GlobalAccumulator => (ty::VARIABLE, modifier::STATIC),
         K::LocalAccumulator => (ty::PROPERTY, modifier::STATIC),
+        K::VertexSet => (ty::VARIABLE, modifier::VERTEX_SET),
         K::Variable
-        | K::VertexSet
         | K::File
         | K::Table
         | K::FilenameVariable
@@ -371,6 +377,41 @@ mod tests {
             tokens[8].4 & modifier::DEFAULT_LIBRARY,
             modifier::DEFAULT_LIBRARY
         );
+    }
+
+    #[test]
+    fn marks_vertex_sets_and_no_other_variable() {
+        let text = "CREATE VERTEX Person (PRIMARY_ID id STRING)\nCREATE UNDIRECTED EDGE Knows (FROM Person, TO Person)\nCREATE QUERY q(VERTEX<Person> p) {\n  INT n = 0;\n  SumAccum<INT> @@total;\n  Start = {p};\n  Next = SELECT t FROM Start:s -(Knows:e)- Person:t ACCUM @@total += 1;\n  n = Next.size();\n  PRINT Next, n;\n}\n";
+        let fixture = Fixture::new(text);
+        let lines: Vec<&str> = text.lines().collect();
+        // Every variable of the query, and whether it is marked as a vertex set.
+        let variables: Vec<(&str, bool)> =
+            decode(&semantic_tokens(&fixture.snapshot(), None))
+                .iter()
+                .filter(|t| t.3 == "variable")
+                .map(|t| {
+                    let (start, end) = (t.1 as usize, (t.1 + t.2) as usize);
+                    (
+                        &lines[t.0 as usize][start..end],
+                        t.4 & modifier::VERTEX_SET != 0,
+                    )
+                })
+                .collect();
+        let names = |marked: bool| -> Vec<&str> {
+            let mut names: Vec<&str> = variables
+                .iter()
+                .filter(|(_, is_set)| *is_set == marked)
+                .map(|(name, _)| *name)
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        // Where they are declared, after FROM, and where they are read.
+        assert_eq!(names(true), ["Next", "Next", "Next", "Start", "Start"]);
+        // A local variable, an accumulator and the aliases of a pattern are not.
+        let mut others = names(false);
+        others.dedup();
+        assert_eq!(others, ["@@total", "e", "n", "s", "t"]);
     }
 
     #[test]

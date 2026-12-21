@@ -11,7 +11,7 @@ CREATE QUERY pr(VERTEX<Person> p, FLOAT damping = 0.85) FOR GRAPH Social {
   MaxAccum<FLOAT> @@max_diff = 9999;
   ^MaxAccum type.builtin
   ^FLOAT type.builtin
-  ^@@max_diff variable.member
+  ^@@max_diff variable.member.accumulator
   ^9999 number
   Start = {Person.*};
   ^Start variable
@@ -24,12 +24,12 @@ CREATE QUERY pr(VERTEX<Person> p, FLOAT damping = 0.85) FOR GRAPH Social {
     Start = SELECT s FROM Start:s -(Follows>:e)- Person:t
   ^SELECT keyword
   ^FROM keyword
-  ^Follows type
+  ^Follows type.edge
   ^e variable
   ^Person type
             ACCUM t.@score += s.@score / s.outdegree("Follows")
   ^ACCUM keyword
-  ^@score variable.member
+  ^@score variable.member.accumulator
   ^outdegree function.method.call
   ^"Follows" string
             POST-ACCUM @@max_diff += abs(s.@score - s.@score');
@@ -54,7 +54,7 @@ CREATE QUERY near(FILE out) SYNTAX v3 {
   ^FILE type.builtin
   CREATE DIRECTED VIRTUAL EDGE Near (FROM Person, TO Person);
   ^VIRTUAL keyword.modifier
-  ^Near type.definition
+  ^Near type.edge
   SELECT m INTO T FROM (n:Person {name: "Adam"})-[:_*1..2]-(m);
   ^name variable.member
   ^_ character.special

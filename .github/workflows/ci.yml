@@ -67,6 +67,7 @@ jobs:
         run: |
           cargo build
           GSQL_LSP_BIN=target/debug/gsql-lsp nvim --headless --clean -u NONE -l editors/neovim/test/e2e.lua
+          GSQL_LSP_BIN=target/debug/gsql-lsp nvim --headless --clean -u NONE -l editors/neovim/test/colors.lua
 
   vscode:
     name: VS Code extension
