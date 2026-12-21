@@ -64,7 +64,7 @@ vim.api.nvim_set_hl(0, 'GsqlEdgeType', { fg = '#74c7ec' })
 vim.api.nvim_set_hl(0, 'GsqlVertexSet', { link = '@variable' }) -- not bold
 ```
 
-- **Vertex sets** are marked by the server (a gsql-lsp newer than 1.0.6), also after `FROM`, where Tree-sitter cannot tell one from a vertex type. With an older server they look like any variable.
+- **Vertex sets** are marked by the server (gsql-lsp 1.1.0 or newer), also after `FROM`, where Tree-sitter cannot tell one from a vertex type. With an older server they look like any variable.
 - **Built-in types** (`INT`, `SumAccum`) take the color of `@type.builtin`, apart from the vertex and tuple types of your schema.
 
 All of these are defaults on groups that end in `.gsql`, set in `plugin/gsql.lua`: a color scheme that styles one, or a `:highlight` of your own, takes its place.

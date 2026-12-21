@@ -1,14 +1,14 @@
 id = "gsql"
 name = "GSQL"
 description = "TigerGraph GSQL: tree-sitter highlighting and the gsql-lsp language server."
-version = "1.0.6"
+version = "1.1.0"
 schema_version = 1
 authors = ["Abraham Chandy"]
 repository = "https://github.com/abrahamchandy95/gsql-lsp"
 
 [grammars.gsql]
 repository = "https://github.com/abrahamchandy95/gsql-lsp"
-rev = "a4f7dcf37cb7d0b1dac187091b2823f63bab7bb5"
+rev = "951c3223707ccf116074be8946f7bcc1c8d141f3"
 path = "tree-sitter-gsql"
 
 [language_servers.gsql-lsp]
