@@ -33,6 +33,8 @@ syntax keyword gsqlKeyword interval range leading trailing both static empty num
 syntax keyword gsqlKeyword year month day hour minute second to_csv
 syntax keyword gsqlKeyword nullable admin virtual tags overwrite password schema vector workload queue proxy
 syntax match gsqlKeyword "\<post[-_]accum\>"
+" `SHOW CONNECTOR STATUS FOR JOB id`: a keyword only after SHOW.
+syntax match gsqlKeyword "\%(\<show\s\+\)\@<=connector\>"
 
 syntax keyword gsqlType int uint float double bool string datetime vertex edge jsonobject jsonarray list bag map file
 syntax match gsqlAccumulatorType "\<\%(sum\|max\|min\|avg\|or\|and\|bitwiseor\|bitwiseand\|deviation\|deviationp\|list\|set\|bag\|map\|heap\|groupby\|array\)accum\>"
@@ -46,6 +48,9 @@ syntax match gsqlLocalAccumulator "\%(@\)\@<!@\h\w*'\="
 syntax match gsqlColumn "\$\%(\d\+\|\"[^\"]*\"\%(:\"[^\"]*\"\)*\|\h[[:alnum:]_.]*\)"
 " A command option, not a negative value (`x = -y`, `RETURN -y`).
 syntax match gsqlOption "\%(^\|\s\)\zs\%([=+*/%<>(,!|&^-]\s*\)\@<!\%(\<\%(return\|print\|then\|else\|when\|and\|or\|not\|in\|limit\|by\)\s\+\)\@<!-\a\w*"
+" The long form of an option, in the two commands that have one:
+" `EXPORT GRAPH ALL --SCHEMA TO "/dir"`.
+syntax match gsqlOption "\%(^\s*\%(export\|import\)\>.*\s\)\@<=--\a\w*\%(-\w\+\)*"
 
 syntax match gsqlNumber "\<\d\+\%(\.\d\+\)\=\%([eE][+-]\=\d\+\)\=\>"
 syntax match gsqlNumber "\%(\w\)\@<!\.\d\+\%([eE][+-]\=\d\+\)\=\>"

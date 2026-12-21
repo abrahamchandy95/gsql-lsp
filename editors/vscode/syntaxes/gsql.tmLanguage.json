@@ -292,8 +292,8 @@
           }
         },
         {
-          "comment": "Type.* in vertex-set seeds",
-          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(\\.)(\\*)",
+          "comment": "Type.* in vertex-set seeds; lib.* and lib.** in INSTALL FUNCTION",
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(\\.)(\\*{1,2})",
           "captures": {
             "1": {
               "name": "entity.name.type.gsql"
@@ -442,6 +442,37 @@
     },
     "keywords": {
       "patterns": [
+        {
+          "comment": "SHOW CONNECTOR STATUS FOR JOB id: CONNECTOR is a keyword only after SHOW",
+          "match": "(?i:\\b(SHOW)\\s+(CONNECTOR)\\b)",
+          "captures": {
+            "1": {
+              "name": "keyword.other.gsql"
+            },
+            "2": {
+              "name": "keyword.other.gsql"
+            }
+          }
+        },
+        {
+          "comment": "EXPORT GRAPH ALL --SCHEMA TO \"/dir\": the options of these two commands also have a long form",
+          "begin": "(?i:^\\s*(EXPORT|IMPORT)\\b)",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.other.gsql"
+            }
+          },
+          "end": "$",
+          "patterns": [
+            {
+              "name": "variable.parameter.option.gsql",
+              "match": "(?<=\\s)--[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*"
+            },
+            {
+              "include": "$self"
+            }
+          ]
+        },
         {
           "name": "keyword.other.gsql",
           "match": "(?i:\\bPOST[-_]ACCUM\\b)"

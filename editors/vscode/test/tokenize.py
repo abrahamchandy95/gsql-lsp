@@ -79,6 +79,9 @@ def tokenize_line(line, stack):
         else:
             pos = m.end()
         if m.end() == len(line) and kind != "begin":
+            # A rule that ends with its line (`"end": "$"`) ends here as well.
+            while stack and stack[-1]["end_re"].search(line, len(line)):
+                stack.pop()
             break
     return tokens
 
@@ -178,6 +181,20 @@ ASSERTIONS = [
     # Nested type arguments in a tuple.
     ("TYPEDEF TUPLE<VERTEX<Person> v, FLOAT score> Rec;", "Rec", "entity.name.type.tuple.gsql"),
     ("TYPEDEF TUPLE<VERTEX<Person> v, FLOAT score> Rec;", "FLOAT", "storage.type.gsql"),
+    # The long form of an option, in the two commands that have one.
+    ('EXPORT GRAPH ALL --SCHEMA TO "/dir"', "--SCHEMA", "variable.parameter.option.gsql"),
+    ('EXPORT GRAPH ALL --SCHEMA TO "/dir"', "EXPORT", "keyword.other.gsql"),
+    ('EXPORT GRAPH ALL --SCHEMA TO "/dir"', "TO", "keyword.other.gsql"),
+    ('  import graph all -KU --keep-users FROM "/dir"', "--keep-users", "variable.parameter.option.gsql"),
+    ('  import graph all -KU --keep-users FROM "/dir"', "-KU", "variable.parameter.option.gsql"),
+    ('  import graph all -KU --keep-users FROM "/dir"', "FROM", "keyword.other.gsql"),
+    ("  x = a --b;", "-", "keyword.operator.gsql"),
+    # CONNECTOR is a keyword after SHOW, and a name elsewhere.
+    ("SHOW CONNECTOR STATUS FOR JOB j1", "CONNECTOR", "keyword.other.gsql"),
+    ("SHOW CONNECTOR STATUS FOR JOB j1", "JOB", "keyword.other.gsql"),
+    ("  x = connector;", " connector", None),
+    ("INSTALL FUNCTION lib1.**", "**", "keyword.operator.wildcard.gsql"),
+    ("INSTALL FUNCTION lib1.*", "*", "keyword.operator.wildcard.gsql"),
 ]
 
 
@@ -193,7 +210,12 @@ def run_tests():
     if lines[1][0][1][-1] != "comment.block.gsql" or lines[1][-1][1][-1] != "keyword.other.gsql":
         failures += 1
         print("FAIL multi-line block comment:", lines)
-    print(f"{len(ASSERTIONS) + 1 - failures} passed, {failures} failed")
+    # The long options of EXPORT end with its line.
+    lines = tokenize('EXPORT GRAPH ALL --DATA TO "/dir"\n  x = a --b;')
+    if [scopes[-1] for token, scopes in lines[1] if token == "-"] != ["keyword.operator.gsql"] * 2:
+        failures += 1
+        print("FAIL long options after an EXPORT line:", lines[1])
+    print(f"{len(ASSERTIONS) + 2 - failures} passed, {failures} failed")
     return failures
 
 

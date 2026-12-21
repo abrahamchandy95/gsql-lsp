@@ -15,6 +15,9 @@ let checks = [
   \ [14, 'NULLABLE', 'gsqlKeyword'], [15, '$"indent":"length"', 'gsqlColumn'], [16, 'DeviationAccum', 'gsqlAccumulatorType'],
   \ [17, 'description', 'gsqlProperty'], [17, 'order', 'gsqlProperty'], [18, '-', ''], [19, '-OPTIMIZE', 'gsqlOption'],
   \ [20, 'PASSWORD', 'gsqlKeyword'],
+  \ [21, 'EXPORT', 'gsqlKeyword'], [21, '-S', 'gsqlOption'], [21, '--SCHEMA', 'gsqlOption'], [21, 'SCHEMA', 'gsqlOption'],
+  \ [21, '--KEEP-USERS', 'gsqlOption'], [21, 'USERS', 'gsqlOption'], [21, 'TO', 'gsqlKeyword'],
+  \ [22, 'CONNECTOR', 'gsqlKeyword'], [22, 'JOB', 'gsqlKeyword'], [23, '--b', ''], [23, 'connector', ''],
   \ ]
 let failures = 0
 for [l, token, want] in checks

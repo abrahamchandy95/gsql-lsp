@@ -18,3 +18,6 @@ PRINT t.description, s.order;
 x = -y;
 INSTALL QUERY -OPTIMIZE pr
 CREATE USER WITH PASSWORD
+EXPORT GRAPH ALL -S --SCHEMA --KEEP-USERS TO "/tmp/x"
+SHOW CONNECTOR STATUS FOR JOB j1
+x = a --b; connector = 1;
