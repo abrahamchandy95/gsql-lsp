@@ -1,7 +1,7 @@
 TREE_SITTER ?= tree-sitter
 GSQL_LSP_BIN ?= target/debug/gsql-lsp
 
-.PHONY: all build release install generate grammar-test queries test lint editor-test neovim-test packaging-test docs-examples builtin-docs clean
+.PHONY: all build release install generate grammar-test queries test lint editor-test neovim-test packaging-test docs-examples docs-templates builtin-docs clean
 
 all: build
 
@@ -50,6 +50,9 @@ packaging-test: build
 
 docs-examples:
 	python3 scripts/docs_examples.py
+
+docs-templates:
+	python3 scripts/docs_templates.py
 
 builtin-docs:
 	python3 scripts/sync_builtin_docs.py

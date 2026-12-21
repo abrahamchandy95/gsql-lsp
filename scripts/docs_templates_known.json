@@ -1,0 +1,260 @@
+{
+  "about": "The differences that scripts/docs_templates.py finds between the syntax in the TigerGraph documentation and the grammar, and what is known of each. kind: gap = the grammar does not parse what the pages describe, docs = the page is wrong or loose, check = the check reads the page wrong. The script fails when it finds a difference that is not listed here, or no longer finds one that is.",
+  "version": "4.3",
+  "known": [
+    {
+      "kind": "gap",
+      "reason": "A star without an edge type before it does not parse (`-(*)-`, `-(*1..2)-`). The formal syntax makes the edge type optional.",
+      "differences": [
+        {
+          "key": "production: pathEdgePattern := atomicEdgePattern | \"(\" pathEdgePattern \")\" | pathEdgePattern \".\" pathEdgePattern | disjPattern | starPattern",
+          "what": "with <starPattern> of (<atomicEdgePattern> | ( <pathEdgePattern> ) | <pathEdgePattern> . <pathEdgePattern> | <disjPattern> | <starPattern>)"
+        },
+        {
+          "key": "production: starPattern := ([atomicEdgePattern] | \"(\" disjPattern \")\") \"*\" [starBounds]",
+          "what": "without [<atomicEdgePattern>]"
+        }
+      ]
+    },
+    {
+      "kind": "gap",
+      "reason": "A call with type arguments does not parse as a statement (`f<INT>(x);`). Only the formal syntax shows this form.",
+      "differences": [
+        {
+          "key": "production: funcCallStmt := name [\"<\" type [\",\" type]* \">\"] \"(\" [argList] \")\" | globalAccumName (\".\" funcName \"(\" [argList] \")\")+ | \"reset_collection_accum\" \"(\" accumName \")\"",
+          "what": "with [< <type> (, <type>)* >]"
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "The template ends with one `\")\"` too many.",
+      "differences": [
+        {
+          "key": "template: CREATE UNDIRECTED EDGE Edge_Type_Name \"(\" FROM Vertex_Type_Name \",\" TO Vertex_Type_Name [ \"|\" FROM Vertex_Type_Name \",\" TO Vertex_Type_Name]* [ \",\" DISCRIMINATOR \"(\" attribute_name type (\",\" attribute_name type)* \")\"] [ \",\" attribute_name type [NULLABLE][DEFAULT default_value]]* \")\" \")\"",
+          "what": ""
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "The template gives ADD and DROP the same `(attribute_list)`. DROP takes names only, ADD takes names with their types.",
+      "differences": [
+        {
+          "key": "template: ALTER VERTEX|EDGE object_type_name ADD|DROP ATTRIBUTE (attribute_list);",
+          "what": "with DROP of (ADD | DROP)"
+        },
+        {
+          "key": "template: ALTER VERTEX|EDGE Object_Type_Name ADD|DROP ATTRIBUTE (attribute_list);",
+          "what": "with DROP of (ADD | DROP)"
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "The brackets are around a part that cannot be left out (`ALTER EDGE e ADD;`).",
+      "differences": [
+        {
+          "key": "template: ALTER EDGE Edge_Type_Name ADD [ATTRIBUTE (attribute_name type [NULLABLE][DEFAULT default_value] [',' attribute_name type [NULLABLE][DEFAULT default_value]]* )];",
+          "what": "without [ATTRIBUTE ( <attribute_name> <type> [NULLABLE] [DEFAULT <default_value>] (, <attribute_name> <type> [NULLABLE] [DEFAULT <default_value>])* )]"
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "`[-n [i],j]`: the comma is outside the brackets, so that it stays when `i` is left out.",
+      "differences": [
+        {
+          "key": "template: RUN LOADING JOB [-noprint] [-dryrun] [-n [i],j] [-max_percent_error mpe ] [-max_error me ] job_name [ USING file_var [=\"file_path_string\"] [, file_var [=\"file_path_string\"]]* [, CONCURRENCY=cnum][,BATCH_SIZE=bnum][,EOF=\"eof_mode\"] ]",
+          "what": "without [<i>]"
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "The template leaves out the `;` after RETURN.",
+      "differences": [
+        {
+          "key": "template: CREATE QUERY <query_name>() FOR GRAPH <Graph_Name> RETURNS (INT) { RETURN <return_value> }",
+          "what": ""
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "The template leaves out the parentheses of the call (`RUN QUERY q1` for `RUN QUERY q1()`).",
+      "differences": [
+        {
+          "key": "template: RUN QUERY -PROFILE BASIC <queryName>",
+          "what": ""
+        },
+        {
+          "key": "template: RUN QUERY -async -PROFILE BASIC <queryName>",
+          "what": ""
+        },
+        {
+          "key": "template: RUN QUERY <query_name>",
+          "what": ""
+        },
+        {
+          "key": "template: RUN QUERY -ASYNC -PROFILE BASIC <queryName>",
+          "what": ""
+        },
+        {
+          "key": "template: RUN QUERY <queryName> -gzip -o \"/path/to/zip.gz\"",
+          "what": ""
+        },
+        {
+          "key": "template: RUN QUERY <queryName> -zstd -o \"/path/to/out.zst\"",
+          "what": ""
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "`or` is a word for the reader: the statement takes one of the two.",
+      "differences": [
+        {
+          "key": "template: DROP SECRET <secret> or <alias>",
+          "what": ""
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "A typing mistake in the template (`<proxy_group_name>2`; `<roleName2` without its `>`).",
+      "differences": [
+        {
+          "key": "template: GRANT ROLE <role_name1> (, role_name2)* [ON GRAPH <graph_name>] TO <username1>|<proxy_group_name1> (, <username2> | <proxy_group_name>2)*",
+          "what": "with <proxy_group_name> 2 of (, <username2> | <proxy_group_name> 2)"
+        },
+        {
+          "key": "template: REVOKE ROLE <roleName1> (, <roleName2)* [ON GRAPH <graphName>] FROM <userName1> (, <userName2>)*",
+          "what": "with (, < <roleName2>)*"
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "A typing mistake in the production (`STEP(\" expr \")\"` for `STEP \"(\" expr \")\"`).",
+      "differences": [
+        {
+          "key": "production: forEachControl := ( iterationVar | \"(\" keyVar (\",\" valueVar)+ \")\") (IN | \":\") setBagExpr | iterationVar IN RANGE \"[\" expr \",\" expr\"]\" [\".\" STEP(\" expr \")\"]",
+          "what": "with [. STEP expr \"]"
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "This version of the production leaves out the word QUERY.",
+      "differences": [
+        {
+          "key": "production: createQuery := CREATE [OR REPLACE] [DISTRIBUTED] [OPENCYPHER] queryName \"(\" [parameterList] \")\" [FOR GRAPH graphName] \"{\" queryBody \"}\"",
+          "what": ""
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "The comma before `[DISCRIMINATOR ...]` is outside the brackets, so that it stays when that part is left out.",
+      "differences": [
+        {
+          "key": "production: insertEdgeStmt := INSERT INTO (edgeType | EDGE name) [\"(\" FROM \",\" TO “,” [(DISCRIMINATOR \"(\" attrName (\",\" attrName)* \")\") ] \")\"] VALUES \"(\" ( \"_\" | expr ) [vertexType] [\",\" ( \"_\" | expr ) [vertexType] [\",\" (\"_\" | expr)]*] \")\"",
+          "what": "without [DISCRIMINATOR ( <attrName> (, <attrName>)* )]"
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "The two alternatives after the comma are not grouped, so that the second one comes without the comma.",
+      "differences": [
+        {
+          "key": "production: tupleFields := (baseType fieldName) | (fieldName baseType) [\",\" (baseType fieldName) | (fieldName baseType)]*",
+          "what": "with <fieldName> <baseType> of (, <baseType> <fieldName> | <fieldName> <baseType>)"
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "The brackets of this version of the production do not match (`[\",\" [columnId]*`).",
+      "differences": [
+        {
+          "key": "production: loadAccumParams := \"(\" filePath \",\" columnId [\",\" [columnId]* \",\" stringLiteral \",\" (TRUE | FALSE) \")\" [\".\"FILTER \"(\" condition \")\"]",
+          "what": "without [, (<columnId>)* , <stringLiteral> , (TRUE | FALSE) ) [. FILTER ( <condition> )]]"
+        },
+        {
+          "key": "production: loadAccumParams := \"(\" filePath \",\" columnId [\",\" [columnId]* \",\" stringLiteral \",\" (TRUE | FALSE) \")\" [\".\"FILTER \"(\" condition \")\"]",
+          "what": "with (<columnId>)* left out"
+        },
+        {
+          "key": "production: loadAccumParams := \"(\" filePath \",\" columnId [\",\" [columnId]* \",\" stringLiteral \",\" (TRUE | FALSE) \")\" [\".\"FILTER \"(\" condition \")\"]",
+          "what": "with (<columnId>)* twice"
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "A parenthesis is missing after FROM, so that the second alternative comes without FROM.",
+      "differences": [
+        {
+          "key": "production: fromClauseV2 := FROM stepV2 | pathPattern [\",\" pathPattern]*)",
+          "what": "with <pathPattern> (, <pathPattern>)* of (FROM <stepV2> | <pathPattern> (, <pathPattern>)*)"
+        },
+        {
+          "key": "production: fromClause := fromClauseV1 | fromClauseV2",
+          "what": "with <fromClauseV2> of (<fromClauseV1> | <fromClauseV2>)"
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "`[\".\" packageName \".\"]*` puts a dot before and after every further package, which gives `a.b..c`.",
+      "differences": [
+        {
+          "key": "production: showPackage := SHOW PACKAGE [ \"-r\" stringLiteral | [ packageName [\".\" packageName \".\"]* [ \".\" functionName | \"*\" ]]?",
+          "what": "with (. <packageName> .)*"
+        },
+        {
+          "key": "production: installFunction := INSTALL FUNCTION [installOptions] [[ packageName [ \".\" packageName \".\"]* [ \".\" functionName | \"*\" | \"**\"] | \"**\"| \"ALL\"]",
+          "what": "with (. <packageName> .)* twice"
+        },
+        {
+          "key": "production: showFunction := SHOW FUNCTION [ * | \"-r\" stringLiteral |[ packageName [ \".\" packageName \".\"]* [ \".\" functionName | \"*\" ] ]",
+          "what": "with (. <packageName> .)* twice"
+        },
+        {
+          "key": "production: dropFunction := DROP FUNCTION packageName [\".\" packageName \".\"]* [ \".\" functionName | \"*\" ]",
+          "what": "with (. <packageName> .)* twice"
+        },
+        {
+          "key": "production: applyRowPolicy := ALTER VERTEX vertexName IN [ GLOBAL | GRAPH graphName ] SET ROW POLICY packageName [\".\" packageName \".\"]* \".\" functionName ON \"(\" [ attributeList ] \")\" [ \"-n\" ]?",
+          "what": "with (. <packageName> .)*"
+        }
+      ]
+    },
+    {
+      "kind": "docs",
+      "reason": "The production of the body of a function has no `;` between its statements.",
+      "differences": [
+        {
+          "key": "production: createFunction := CREATE [OR REPLACE] FUNCTION packageName [ \".\" packageName ]* \".\" functionName \"(\" [parameterList] \")\" RETURNS \"(\" baseType \")\" \"{\" functionBody \"}\"",
+          "what": ""
+        },
+        {
+          "key": "production: functionBody := [declStmt | declExceptStmt | functionBodyStmt]+",
+          "what": "with ((<declStmt> | <declExceptStmt> | <functionBodyStmt>))+ more than once"
+        }
+      ]
+    },
+    {
+      "kind": "check",
+      "reason": "An example with its output below it, which the check takes for a template.",
+      "differences": [
+        {
+          "key": "template: RUN QUERY count_friends_of2(\"person2\", false) { \"error\": false, \"message\": \"\", \"version\": { \"schema\": 0, \"edition\": \"enterprise\", \"api\": \"v2\" }, \"results\": [{ \"@@num_friends\": 2, \"include_coworkers\": false }] }",
+          "what": ""
+        }
+      ]
+    }
+  ]
+}
