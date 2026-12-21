@@ -221,6 +221,8 @@ export default grammar({
     [$._soft_keyword, $.file_declaration],
     // `UPDATE s FROM ...` vs a declaration of type `update`
     [$._soft_keyword, $.update_statement],
+    // `FROM (Person):s` (one vertex type) vs `FROM (s)` (a node)
+    [$._vertex_type_atom, $.node_pattern],
   ],
 
   rules: {
@@ -597,6 +599,8 @@ export default grammar({
       choice(
         seq(
           kw('QUERY'),
+          // `INTERPRET QUERY -QUEUE q1 () { ... }`
+          repeat($.command_option),
           field('parameters', $.parameter_list),
           repeat($._query_option),
           field('body', $.query_body),
@@ -1016,11 +1020,16 @@ export default grammar({
       seq(':', field('alias', $.identifier)),
     ),
 
-    vertex_type_alternation: $ => seq(
-      '(',
-      $._vertex_type_atom,
-      repeat1(seq('|', $._vertex_type_atom)),
-      ')',
+    vertex_type_alternation: $ => choice(
+      seq(
+        '(',
+        $._vertex_type_atom,
+        repeat1(seq('|', $._vertex_type_atom)),
+        ')',
+      ),
+      // `(Person):s`: one type. Where nothing tells the two apart, `(s)` is
+      // a node of the openCypher-style syntax.
+      prec.dynamic(-1, seq('(', $._vertex_type_atom, ')')),
     ),
 
     _vertex_type_atom: $ => choice(
@@ -1678,8 +1687,17 @@ export default grammar({
       repeat($.command_option),
       field('job', $._name),
       repeat($.command_option),
-      optional($.using_clause),
+      optional(alias($._job_using_clause, $.using_clause)),
     ),
+
+    // `USING f1, f2="b.csv", EOF="true"`: a file variable may stand without a
+    // value, for the file that the job names for it.
+    _job_using_clause: $ => seq(
+      kw('USING'),
+      commaSep1(choice($.option_assignment, alias($._file_variable, $.option_assignment))),
+    ),
+
+    _file_variable: $ => field('key', $.identifier),
 
     // `-force`, `-n 1,100`, `-PROFILE BASIC`, `-o "out.gz"`
     command_option: $ => seq(
@@ -1691,6 +1709,9 @@ export default grammar({
     line_end: _ => '$',
 
     option_flag: _ => /-[A-Za-z][A-Za-z0-9_]*/,
+
+    // `--SCHEMA`, `--KEEP-USERS`
+    _long_flag: _ => /--[A-Za-z][A-Za-z0-9_]*(-[A-Za-z0-9_]+)*/,
 
     drop_statement: $ => seq(
       kw('DROP'),
@@ -1758,6 +1779,8 @@ export default grammar({
           kw('GROUP'),
           kw('SCHEMA'),
           kw('LOADING'),
+          // `SHOW CONNECTOR STATUS FOR JOB g.load_job.kafka.1700000000000`
+          kw('CONNECTOR'),
           // `SHOW DEFAULT ROLES IN GRAPH g`, `SHOW PROXY USER u`, `SHOW WORKLOAD QUEUE q`
           kw('DEFAULT'),
           kw('PROXY'),
@@ -1792,7 +1815,7 @@ export default grammar({
     )),
 
     // `ALTER VERTEX Person IN GLOBAL SET ROW POLICY lib.f ON (gender)`,
-    // `ALTER VERTEX Person IN GRAPH g CLEAR ROW POLICY`
+    // `ALTER VERTEX Person IN GRAPH g CLEAR ROW POLICY -n`
     row_policy_statement: $ => seq(
       kw('ALTER'),
       field('kind', choice(kw('VERTEX'), kw('EDGE'))),
@@ -1807,23 +1830,32 @@ export default grammar({
           field('function', $.name_pattern),
           kw('ON'),
           '(',
-          commaSep1(field('attribute', $.identifier)),
+          // The list may be empty: `ON ()`.
+          commaSep(field('attribute', $.identifier)),
           ')',
         ),
         seq(kw('CLEAR'), kw('ROW'), kw('POLICY')),
       ),
+      optional(alias($._flag, $.command_option)),
     ),
 
-    // `INSTALL FUNCTION lib1.func1`, `INSTALL FUNCTION ALL`
+    // `INSTALL FUNCTION lib1.func1`, `INSTALL FUNCTION ALL`, `INSTALL FUNCTION **`
     install_function_statement: $ => seq(
       kw('INSTALL'),
       kw('FUNCTION'),
       repeat(alias($._flag, $.command_option)),
       optional(choice(
-        alias('*', $.wildcard),
+        alias(choice('*', '**'), $.wildcard),
         kw('ALL'),
-        commaSep1(field('function', $.name_pattern)),
+        commaSep1(field('function', alias($._function_pattern, $.name_pattern))),
       )),
+    ),
+
+    // A name pattern that may also end in `**`: `lib1.func1`, `lib1.*`, `lib1.**`.
+    _function_pattern: $ => seq(
+      $.identifier,
+      repeat(seq('.', $.identifier)),
+      optional(seq(optional('.'), alias(choice('*', '**'), $.wildcard))),
     ),
 
     // A name or a dotted path that may end in a wildcard: `q1`, `lib1.func1`, `lib1.*`.
@@ -1915,7 +1947,16 @@ export default grammar({
       seq(kw('CLEAR'), kw('GRAPH'), kw('STORE'), repeat($.option_flag)),
       seq(
         choice(kw('EXPORT'), kw('IMPORT')),
-        repeat(choice($._command_argument, kw('GRAPH'), kw('ALL'), kw('TO'), kw('FROM'))),
+        // `EXPORT GRAPH ALL --SCHEMA TO "/dir"`: the options of these two
+        // commands also have a long form.
+        repeat(choice(
+          $._command_argument,
+          alias($._long_flag, $.option_flag),
+          kw('GRAPH'),
+          kw('ALL'),
+          kw('TO'),
+          kw('FROM'),
+        )),
       ),
       seq(kw('SET'), field('name', $.identifier), '=', field('value', $._option_value)),
       // Workload queues: `LIST WORKLOAD QUEUE`, `PUT WORKLOAD QUEUE FROM "queues.json"`.

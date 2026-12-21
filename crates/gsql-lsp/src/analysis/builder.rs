@@ -2715,6 +2715,21 @@ mod tests {
     }
 
     #[test]
+    fn one_vertex_type_in_parentheses_types_its_alias() {
+        let (_, analysis) = Analysis::parse(&query(
+            "R = SELECT c FROM (Person):s -(follows>)- (Person) -(_)- (Company):c;",
+        ));
+        assert_eq!(
+            alias_type(&analysis, "s"),
+            Ty::Vertex(vec!["Person".into()])
+        );
+        assert_eq!(
+            alias_type(&analysis, "c"),
+            Ty::Vertex(vec!["Company".into()])
+        );
+    }
+
+    #[test]
     fn a_tuple_field_does_not_type_a_variable_of_the_same_name() {
         let (_, analysis) = Analysis::parse(
             "CREATE QUERY q() {\n  TYPEDEF TUPLE<INT name> Info;\n  STRING name = \"a\";\n  y = name;\n  PRINT y;\n}\n",

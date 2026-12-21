@@ -26,6 +26,7 @@
   "BUILTIN"
   "BY"
   "CLEAR"
+  "CONNECTOR"
   "CONSTANT"
   "CREATE"
   "DATA_SOURCE"

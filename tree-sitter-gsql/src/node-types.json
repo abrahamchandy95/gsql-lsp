@@ -3574,7 +3574,7 @@
       },
       "value": {
         "multiple": false,
-        "required": true,
+        "required": false,
         "types": [
           {
             "type": "boolean",
@@ -4468,6 +4468,16 @@
           }
         ]
       }
+    },
+    "children": {
+      "multiple": false,
+      "required": false,
+      "types": [
+        {
+          "type": "command_option",
+          "named": true
+        }
+      ]
     }
   },
   {
@@ -4877,6 +4887,10 @@
         "multiple": false,
         "required": true,
         "types": [
+          {
+            "type": "CONNECTOR",
+            "named": false
+          },
           {
             "type": "DATA_SOURCE",
             "named": false
@@ -6292,6 +6306,10 @@
   },
   {
     "type": "COMPRESS",
+    "named": false
+  },
+  {
+    "type": "CONNECTOR",
     "named": false
   },
   {

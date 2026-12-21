@@ -1009,6 +1009,28 @@ mod tests {
     }
 
     #[test]
+    fn run_using_names_a_file_variable_without_a_value() {
+        let (text, offset) = cursor(
+            "RUN LOADING JOB lj2 USING |f1, EOF=\"true\"\nRUN LOADING JOB lj USING f1\n",
+        );
+        let fixture =
+            Fixture::with_files(&text, &[("file:///test/jobs.gsql", JOBS)]);
+        let snapshot = fixture.snapshot();
+        let at = snapshot.position(offset);
+        assert_eq!(
+            lines(&definition(&snapshot, at)),
+            [("jobs.gsql".to_string(), 5)]
+        );
+        let found = lines(&references(&snapshot, at, false));
+        assert_eq!(
+            found,
+            [("jobs.gsql".to_string(), 6), ("main.gsql".to_string(), 0)]
+        );
+        let edit = rename(&snapshot, at, "data").unwrap();
+        assert_eq!(edit.changes["file:///test/main.gsql"].len(), 1);
+    }
+
+    #[test]
     fn file_variable_references_reach_run_statements_in_other_files() {
         let (text, offset) = cursor(
             "CREATE LOADING JOB lj FOR GRAPH G {\n  DEFINE FILENAME |f1;\n  LOAD f1 TO VERTEX SPV VALUES ($0, $1);\n}\n",

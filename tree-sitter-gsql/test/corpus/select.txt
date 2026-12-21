@@ -681,3 +681,75 @@ CREATE QUERY props() SYNTAX v3 {
                 alias: (identifier)))
             (node_pattern
               alias: (identifier))))))))
+
+================================================================================
+One vertex type in parentheses (SYNTAX v2), and a lone node (SYNTAX v3)
+================================================================================
+
+CREATE QUERY q() SYNTAX v2 {
+  A = SELECT s FROM (Person):s;
+  B = SELECT t FROM (Person) -(Knows>)- (Person):t;
+  C = SELECT t FROM Person:s -(Knows>)- (Person);
+  D = SELECT s FROM (s);
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (query_definition
+    name: (identifier)
+    parameters: (parameter_list)
+    (syntax_clause
+      version: (identifier))
+    body: (query_body
+      (assignment_statement
+        left: (identifier)
+        right: (select_statement
+          result: (identifier)
+          (from_clause
+            (path_pattern
+              (vertex_pattern
+                type: (vertex_type_alternation
+                  (identifier))
+                alias: (identifier))))))
+      (assignment_statement
+        left: (identifier)
+        right: (select_statement
+          result: (identifier)
+          (from_clause
+            (path_pattern
+              (vertex_pattern
+                type: (vertex_type_alternation
+                  (identifier)))
+              (edge_step
+                (edge_pattern
+                  type: (edge_atom
+                    name: (identifier)))
+                (vertex_pattern
+                  type: (vertex_type_alternation
+                    (identifier))
+                  alias: (identifier)))))))
+      (assignment_statement
+        left: (identifier)
+        right: (select_statement
+          result: (identifier)
+          (from_clause
+            (path_pattern
+              (vertex_pattern
+                type: (identifier)
+                alias: (identifier))
+              (edge_step
+                (edge_pattern
+                  type: (edge_atom
+                    name: (identifier)))
+                (vertex_pattern
+                  type: (vertex_type_alternation
+                    (identifier))))))))
+      (assignment_statement
+        left: (identifier)
+        right: (select_statement
+          result: (identifier)
+          (from_clause
+            (cypher_pattern
+              (node_pattern
+                alias: (identifier)))))))))

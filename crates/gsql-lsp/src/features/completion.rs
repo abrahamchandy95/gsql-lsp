@@ -7128,6 +7128,9 @@ mod tests {
             "{job}RUN LOADING JOB lj\n  USING f1=\"x\",\n  |"
         ));
         assert_eq!(found, ["f2", "CONCURRENCY", "BATCH_SIZE", "EOF"]);
+        // A file variable may stand without a value.
+        let found = travel(&format!("{job}RUN LOADING JOB lj USING f1, |"));
+        assert_eq!(found, ["f2", "CONCURRENCY", "BATCH_SIZE", "EOF"]);
         // LOAD statements keep their own options.
         let found = travel(
             "CREATE LOADING JOB lj FOR GRAPH Travel {\n  LOAD f1 TO VERTEX Person VALUES ($0) USING |\n}\n",
