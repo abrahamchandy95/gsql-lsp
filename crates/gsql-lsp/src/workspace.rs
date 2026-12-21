@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tree_sitter::Tree;
 
@@ -362,6 +362,31 @@ impl Workspace {
             .any(|root| path.starts_with(canonical(root)))
     }
 
+    /// Whether a scan of the workspace roots reaches `path`: it lies under
+    /// one of them, and no folder on the way from that root is one that
+    /// scans skip.
+    pub fn scans(&self, path: &Path) -> bool {
+        let canonical = |p: &Path| {
+            std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+        };
+        let real = canonical(path);
+        let real_roots: Vec<PathBuf> = self
+            .roots
+            .iter()
+            .map(|root| canonical(root))
+            .collect();
+        // By the real folders, or by the path as it is spelled, through the
+        // links that a scan follows: into a folder that it skips under its
+        // own name, or out of the workspace.
+        real_roots
+            .iter()
+            .any(|root| scan_reaches(root, &real))
+            || self.roots.iter().any(|root| {
+                scan_reaches(root, path)
+                    && scan_follows_links(root, path, &real_roots)
+            })
+    }
+
     pub fn file(&self, uri: &str) -> Option<&FileIndex> {
         self.files.get(&uri::key(uri))
     }
@@ -525,6 +550,58 @@ impl Workspace {
     }
 }
 
+/// Whether scans leave a folder of this name unread: a hidden one, or one
+/// that build tools fill.
+fn skipped_dir(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with('.') || SKIPPED_DIRS.contains(&name.as_ref())
+}
+
+/// Whether a scan that starts at `folder` reaches the file at `path`: it is
+/// below the folder, and no folder between the two is one that scans skip.
+pub fn scan_reaches(folder: &Path, path: &Path) -> bool {
+    path.strip_prefix(folder).is_ok_and(|below| {
+        let mut folders = below.components();
+        // (The name of the file.)
+        folders.next_back();
+        !folders.any(|folder| skipped_dir(folder.as_os_str()))
+    })
+}
+
+/// Whether a scan that starts at `folder` follows every linked folder on the
+/// way to the file at `path`: not one that leads above a workspace root
+/// (the whole disk may be there, see `scan_with_limit`).
+fn scan_follows_links(
+    folder: &Path,
+    path: &Path,
+    real_roots: &[PathBuf],
+) -> bool {
+    let Ok(below) = path.strip_prefix(folder) else {
+        return false;
+    };
+    let mut folders = below.components();
+    // (The name of the file.)
+    folders.next_back();
+    let mut at = folder.to_path_buf();
+    folders.all(|name| {
+        at.push(name);
+        let linked = std::fs::symlink_metadata(&at)
+            .is_ok_and(|entry| entry.file_type().is_symlink());
+        !linked || {
+            let target =
+                std::fs::canonicalize(&at).unwrap_or_else(|_| at.clone());
+            !real_roots
+                .iter()
+                .any(|root| root.starts_with(&target))
+        }
+    })
+}
+
+/// Whether the file is larger than those that scans index.
+pub fn too_large(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|file| file.len() > MAX_FILE_BYTES)
+}
+
 /// The GSQL files directly inside `dir` (no subfolders), for a file that is
 /// outside every workspace folder: its neighbours may hold the schema.
 pub fn scan_directory(dir: &Path) -> Vec<PathBuf> {
@@ -581,8 +658,8 @@ pub fn loose_project(file: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
 pub struct ScanReport {
     /// The files to index, sorted by path.
     pub files: Vec<PathBuf>,
-    /// GSQL files left out because of `MAX_FILES`.
-    pub dropped_files: usize,
+    /// The GSQL files left out because of `MAX_FILES`.
+    pub left_out: Vec<PathBuf>,
     /// Directories left unread because of `MAX_DIRECTORIES`.
     pub dropped_directories: usize,
     /// Directories left unread because 200,000 paths were already collected.
@@ -595,10 +672,10 @@ impl ScanReport {
     /// The warning for an incomplete scan, naming each limit that was hit.
     pub fn warning(&self) -> Option<String> {
         let mut parts = Vec::new();
-        if self.dropped_files > 0 {
+        if !self.left_out.is_empty() {
             parts.push(format!(
                 "only {MAX_FILES} GSQL files were indexed ({} more skipped; files that declare schema objects and files nearest the root come first)",
-                self.dropped_files
+                self.left_out.len()
             ));
         }
         if self.dropped_directories > 0 {
@@ -742,11 +819,7 @@ fn scan_with_limit(roots: &[PathBuf], max_files: usize) -> ScanReport {
                 .then(|| std::fs::metadata(entry.path()));
             let linked_dir = matches!(&target, Some(Ok(m)) if m.is_dir());
             if file_type.is_dir() || linked_dir {
-                let text = name.to_string_lossy();
-                if text.starts_with('.')
-                    || SKIPPED_DIRS.contains(&text.as_ref())
-                    || depth >= MAX_DEPTH
-                {
+                if skipped_dir(&name) || depth >= MAX_DEPTH {
                     continue;
                 }
                 let path = entry.path();
@@ -787,8 +860,11 @@ fn scan_with_limit(roots: &[PathBuf], max_files: usize) -> ScanReport {
             .map(|(depth, path)| (!declares_schema(&path), depth, path))
             .collect();
         ranked.sort();
-        report.dropped_files = ranked.len() - max_files;
-        ranked.truncate(max_files);
+        report.left_out = ranked
+            .split_off(max_files)
+            .into_iter()
+            .map(|(_, _, path)| path)
+            .collect();
         found = ranked
             .into_iter()
             .map(|(_, depth, path)| (depth, path))
@@ -819,6 +895,85 @@ pub fn read_text(path: &Path) -> std::io::Result<String> {
     Ok(String::from_utf8(bytes).unwrap_or_else(|err| {
         String::from_utf8_lossy(err.as_bytes()).into_owned()
     }))
+}
+
+/// The most threads that index files at once.
+///
+/// Two with musl, whose allocator takes one lock for every thread. Measured
+/// on Linux with 12 cores: 2 threads index 1.6 times as fast as one, 4 are
+/// no faster than 2, and with 6 or more a large workspace took many times
+/// as long as with one. (With glibc, 6 threads index 5 times as fast
+/// there.)
+const MAX_INDEXERS: usize = if cfg!(target_env = "musl") { 2 } else { 8 };
+
+/// Parses and indexes files from disk like [`index_file`], on several
+/// threads (the thread that asks is one of them, and waits for the others).
+/// The index of each file is at its place in `files`: `None` for a file that
+/// cannot be read.
+pub fn index_files(
+    files: &[PathBuf],
+    encoding: PositionEncoding,
+) -> Vec<Option<FileIndex>> {
+    // Half the cores: the editor works at the same time. On a machine with
+    // 12 cores, 6 threads index 5 times as fast as one. With 8 the index is
+    // ready 10 ms sooner, but the editor draws the first colors of a file
+    // 8 ms later than with one thread (2 ms later with 6).
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get() / 2)
+        .clamp(1, MAX_INDEXERS);
+    index_files_on(threads, files, encoding)
+}
+
+/// `index_files` on this many threads at most.
+fn index_files_on(
+    threads: usize,
+    files: &[PathBuf],
+    encoding: PositionEncoding,
+) -> Vec<Option<FileIndex>> {
+    let threads = threads.min(files.len());
+    let next = AtomicUsize::new(0);
+    // Each thread takes the next file that no other has taken.
+    let work = || {
+        let mut indexed = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = files.get(at) else {
+                return indexed;
+            };
+            // (A panic in the analysis of one file must not lose the others.)
+            match std::panic::catch_unwind(|| index_file(file, encoding)) {
+                Ok(index) => indexed.push((at, index)),
+                Err(panic) => eprintln!(
+                    "gsql-lsp: internal error indexing {}: {}",
+                    file.display(),
+                    crate::panic_message(panic)
+                ),
+            }
+        }
+    };
+    let indexed = std::thread::scope(|scope| {
+        // (A thread that cannot be started is done without.)
+        let others: Vec<_> = (1..threads)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("gsql-lsp-indexer".into())
+                    .stack_size(crate::STACK_SIZE)
+                    .spawn_scoped(scope, work)
+                    .ok()
+            })
+            .collect();
+        let mut indexed = work();
+        for other in others {
+            indexed.extend(other.join().unwrap_or_default());
+        }
+        indexed
+    });
+    let mut indexes = Vec::new();
+    indexes.resize_with(files.len(), || None);
+    for (at, index) in indexed {
+        indexes[at] = index;
+    }
+    indexes
 }
 
 /// Parses and indexes a file from disk.
@@ -927,19 +1082,22 @@ mod tests {
         )
         .unwrap();
         let report = scan_with_limit(std::slice::from_ref(&dir), 3);
-        let names: Vec<String> = report
-            .files
-            .iter()
-            .map(|p| {
-                p.strip_prefix(&dir)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            })
-            .collect();
+        let names = |files: &[PathBuf]| -> Vec<String> {
+            files
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(&dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect()
+        };
+        let (kept, left_out) =
+            (names(&report.files), names(&report.left_out));
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(names, ["a/b/c/zz.gsql", "q0.gsql", "q1.gsql"]);
-        assert_eq!(report.dropped_files, 2);
+        assert_eq!(kept, ["a/b/c/zz.gsql", "q0.gsql", "q1.gsql"]);
+        assert_eq!(left_out, ["q2.gsql", "q3.gsql"]);
         assert!(
             report
                 .warning()
@@ -1028,6 +1186,248 @@ mod tests {
             (dir.join("p"), vec![dir.join("p/schema/s.gsql")])
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Indexing on several threads gives what indexing one file after the
+    /// other gives, in the order of the files.
+    #[test]
+    fn many_files_are_indexed_like_one_by_one() {
+        let dir = std::env::temp_dir()
+            .join(format!("gsql-index-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        for i in 0..150 {
+            let text = match i % 4 {
+                0 => format!(
+                    "CREATE VERTEX V{i} (PRIMARY_ID id STRING, a{i} INT)\n"
+                ),
+                1 => format!("CREATE QUERY q{i}(INT x) {{\n  PRINT x;\n}}\n"),
+                // A statement that is broken by a misspelled keyword.
+                2 => format!(
+                    "CREATE QUERY r{i}() {{\n  R = SELECT s FORM P:s;\n  PRINT R;\n}}\n"
+                ),
+                _ => String::new(),
+            };
+            let path = dir.join(format!("f{i:03}.gsql"));
+            std::fs::write(&path, text).unwrap();
+            files.push(path);
+        }
+        files.insert(40, dir.join("missing.gsql"));
+        let summary =
+            |indexes: &[FileIndex]| -> Vec<(String, Vec<String>, usize)> {
+                indexes
+                    .iter()
+                    .map(|index| {
+                        let names = index
+                            .symbols
+                            .iter()
+                            .map(|s| s.name.clone())
+                            .collect();
+                        (index.uri.clone(), names, index.references.len())
+                    })
+                    .collect()
+            };
+        let encoding = PositionEncoding::Utf16;
+        let one_by_one: Vec<FileIndex> = files
+            .iter()
+            .filter_map(|file| index_file(file, encoding))
+            .collect();
+        // (On four threads whatever the machine has, and on its own count.)
+        let on_four = index_files_on(4, &files, encoding);
+        let on_its_own = index_files(&files, encoding);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(one_by_one.len(), 150);
+        for together in [on_four, on_its_own] {
+            // Each at the place of its file, and nothing for the missing one.
+            assert_eq!(together.len(), files.len());
+            assert!(together[40].is_none());
+            let together: Vec<FileIndex> =
+                together.into_iter().flatten().collect();
+            assert_eq!(summary(&together), summary(&one_by_one));
+        }
+        assert!(index_files(&[], encoding).is_empty());
+    }
+
+    /// Every GSQL file below `dir`, whatever scans skip (links are not followed).
+    fn all_files(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                all_files(&path, found);
+            } else if is_gsql_file(&path) {
+                found.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn scans_tells_what_a_scan_of_the_roots_finds() {
+        let dir = std::env::temp_dir()
+            .join(format!("gsql-scans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = [
+            "a.gsql",
+            "src/b.gsql",
+            "src/deep/c.gsql",
+            "build/d.gsql",
+            "src/build/e.gsql",
+            ".hidden/f.gsql",
+            "src/.cache/deep/g.gsql",
+            "node_modules/pkg/h.gsql",
+            "other/target/i.gsql",
+            "builds/j.gsql",
+            "src/.k.gsql",
+        ];
+        for file in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let workspace = Workspace {
+            roots: vec![dir.clone()],
+            ..Workspace::default()
+        };
+        let scanned = scan(std::slice::from_ref(&dir));
+        let mut all = Vec::new();
+        all_files(&dir, &mut all);
+        let outside = std::env::temp_dir().join("elsewhere.gsql");
+        let answers: Vec<(PathBuf, bool)> = all
+            .iter()
+            .map(|file| (file.clone(), workspace.scans(file)))
+            .collect();
+        let outside_is_scanned = workspace.scans(&outside);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(all.len(), files.len());
+        assert_eq!(scanned.len(), 5, "{scanned:?}");
+        for (file, answer) in answers {
+            assert_eq!(answer, scanned.contains(&file), "{}", file.display());
+        }
+        assert!(!outside_is_scanned);
+    }
+
+    /// A root is scanned whatever its name, and a folder below a skipped
+    /// root is reached from that root only.
+    #[test]
+    fn scans_starts_at_each_root() {
+        let dir = std::env::temp_dir()
+            .join(format!("gsql-scans-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build/out")).unwrap();
+        std::fs::write(dir.join("build/out/a.gsql"), "").unwrap();
+        let file = dir.join("build/out/a.gsql");
+        let scans = |roots: &[PathBuf]| {
+            let workspace = Workspace {
+                roots: roots.to_vec(),
+                ..Workspace::default()
+            };
+            (workspace.scans(&file), workspace.contains(&file))
+        };
+        let outer = scans(std::slice::from_ref(&dir));
+        let both = scans(&[dir.clone(), dir.join("build")]);
+        let none = scans(&[]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(outer, (false, true));
+        assert_eq!(both, (true, true));
+        assert_eq!(none, (false, false));
+    }
+
+    /// A scan follows a link into a folder that it skips under its own
+    /// name: the files are found as the link spells them.
+    #[cfg(unix)]
+    #[test]
+    fn scans_follows_a_link_into_a_skipped_folder() {
+        let dir = std::env::temp_dir()
+            .join(format!("gsql-scans-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build/v3")).unwrap();
+        std::fs::write(dir.join("build/v3/a.gsql"), "").unwrap();
+        std::os::unix::fs::symlink(dir.join("build/v3"), dir.join("latest"))
+            .unwrap();
+        let workspace = Workspace {
+            roots: vec![dir.clone()],
+            ..Workspace::default()
+        };
+        let scanned = scan(std::slice::from_ref(&dir));
+        let through_the_link = workspace.scans(&dir.join("latest/a.gsql"));
+        // (One written after the scan: the next scan finds it there.)
+        std::fs::write(dir.join("build/v3/new.gsql"), "").unwrap();
+        let a_new_file = workspace.scans(&dir.join("latest/new.gsql"));
+        let by_its_own_name = workspace.scans(&dir.join("build/v3/a.gsql"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(scanned, [dir.join("latest/a.gsql")]);
+        assert!(through_the_link);
+        assert!(a_new_file);
+        assert!(!by_its_own_name);
+    }
+
+    /// A scan follows a link out of the workspace, but not one that leads
+    /// above a root: the files are told apart in the same way.
+    #[cfg(unix)]
+    #[test]
+    fn scans_follows_the_links_that_a_scan_follows() {
+        let dir = std::env::temp_dir()
+            .join(format!("gsql-scans-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for file in [
+            "ws/a.gsql",
+            "other/b.gsql",
+            "other/build/c.gsql",
+            "sibling/d.gsql",
+        ] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let root = dir.join("ws");
+        std::os::unix::fs::symlink(dir.join("other"), root.join("ext"))
+            .unwrap();
+        std::os::unix::fs::symlink(&dir, root.join("up")).unwrap();
+        let workspace = Workspace {
+            roots: vec![root.clone()],
+            ..Workspace::default()
+        };
+        let scanned = scan(std::slice::from_ref(&root));
+        let answers: Vec<bool> = [
+            "ext/b.gsql",
+            "ext/build/c.gsql",
+            "up/sibling/d.gsql",
+            "up/other/b.gsql",
+        ]
+        .iter()
+        .map(|file| workspace.scans(&root.join(file)))
+        .collect();
+        // (The files themselves are outside the root.)
+        let by_their_own_names = workspace.scans(&dir.join("other/b.gsql"))
+            || workspace.scans(&dir.join("sibling/d.gsql"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(scanned, [root.join("a.gsql"), root.join("ext/b.gsql")]);
+        assert_eq!(answers, [true, false, false, false]);
+        assert!(!by_their_own_names);
+    }
+
+    #[test]
+    fn too_large_is_larger_than_a_scan_indexes() {
+        let dir = std::env::temp_dir()
+            .join(format!("gsql-too-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sized = |name: &str, bytes: u64| {
+            let path = dir.join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(bytes).unwrap();
+            path
+        };
+        let largest = sized("largest.gsql", MAX_FILE_BYTES);
+        let larger = sized("larger.gsql", MAX_FILE_BYTES + 1);
+        let scanned = scan(std::slice::from_ref(&dir));
+        let answers = (
+            too_large(&largest),
+            too_large(&larger),
+            too_large(&dir.join("missing.gsql")),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(scanned, [largest]);
+        assert_eq!(answers, (false, true, false));
     }
 
     #[test]

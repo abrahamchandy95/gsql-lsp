@@ -864,6 +864,136 @@ fn a_loose_project_file_changed_on_disk_is_indexed_again() {
     client.shutdown();
 }
 
+/// A bulk change (a branch that is switched) is read off the thread that
+/// answers; a request that reads the index still sees all of it.
+#[test]
+fn many_files_changed_on_disk_are_indexed_again() {
+    let query =
+        |name: &str| format!("CREATE QUERY {name}() {{\n  PRINT 1;\n}}\n");
+    let files: Vec<(String, String)> = (0..64)
+        .map(|i| (format!("q{i:02}.gsql"), query(&format!("before{i:02}"))))
+        .collect();
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(file, text)| (file.as_str(), text.as_str()))
+        .collect();
+    let root = temp_workspace("many-changed", &borrowed);
+    let mut client = Client::start(&root);
+    client.indexed();
+    assert_eq!(symbol_uris(&mut client, "before").len(), 64);
+    // One in four is deleted, the others declare a query of another name.
+    let mut changes = Vec::new();
+    for (i, (file, _)) in files.iter().enumerate() {
+        let path = root.join(file);
+        let uri = gsql_lsp::uri::from_path(&path);
+        if i % 4 == 0 {
+            std::fs::remove_file(&path).unwrap();
+            changes.push(json!({ "uri": uri, "type": 3 }));
+        } else {
+            std::fs::write(&path, query(&format!("after{i:02}"))).unwrap();
+            changes.push(json!({ "uri": uri, "type": 2 }));
+        }
+    }
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": changes }),
+    );
+    let after = symbol_uris(&mut client, "after");
+    let before = symbol_uris(&mut client, "before");
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(after.len(), 48);
+    assert_eq!(before, Vec::<String>::new());
+    client.shutdown();
+}
+
+/// A scan leaves out hidden folders and those that build tools fill: a
+/// change in one of them does not put its files into the index either.
+#[test]
+fn a_file_changed_in_a_folder_that_scans_skip_is_not_indexed() {
+    let root = temp_workspace("skipped-folders", &[("schema.gsql", SCHEMA)]);
+    let ghost = SCHEMA.replace("Person", "Ghost");
+    let mut copies = Vec::new();
+    for folder in ["build", ".cache", "src/node_modules"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+        let copy = root.join(folder).join("copy.gsql");
+        std::fs::write(&copy, &ghost).unwrap();
+        copies.push(copy);
+    }
+    let mut client = Client::start(&root);
+    client.indexed();
+    let after_the_scan = symbol_uris(&mut client, "Ghost");
+    // A build writes its copies again; a file of the sources changes too.
+    let schema = root.join("schema.gsql");
+    std::fs::write(&schema, SCHEMA.replace("Person", "Human")).unwrap();
+    let changes: Vec<Value> = copies
+        .iter()
+        .chain([&schema])
+        .map(|file| json!({ "uri": gsql_lsp::uri::from_path(file), "type": 2 }))
+        .collect();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": changes }),
+    );
+    let human = symbol_uris(&mut client, "Human");
+    let ghosts = symbol_uris(&mut client, "Ghost");
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(after_the_scan, Vec::<String>::new());
+    assert_eq!(human.len(), 1, "the change of the source is indexed");
+    assert_eq!(ghosts, Vec::<String>::new());
+    client.shutdown();
+}
+
+/// A document in a folder that scans skip is indexed while it is open, and
+/// leaves the index when it is closed: a scan would not find its file.
+#[test]
+fn a_document_closed_in_a_folder_that_scans_skip_leaves_the_index() {
+    let root = temp_workspace("closed-skipped", &[("schema.gsql", SCHEMA)]);
+    let ghost = SCHEMA.replace("Person", "Ghost");
+    std::fs::create_dir_all(root.join("build")).unwrap();
+    let copy = root.join("build").join("copy.gsql");
+    std::fs::write(&copy, &ghost).unwrap();
+    let mut client = Client::start(&root);
+    client.indexed();
+    let copy = gsql_lsp::uri::from_path(&copy);
+    client.open(&copy, &ghost);
+    let while_open = symbol_uris(&mut client, "Ghost");
+    client.close(&copy);
+    let closed = symbol_uris(&mut client, "Ghost");
+    let person = symbol_uris(&mut client, "Person");
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(while_open, vec![copy]);
+    assert_eq!(closed, Vec::<String>::new());
+    assert_eq!(person.len(), 1);
+    client.shutdown();
+}
+
+/// A workspace folder that another one would skip (its `build` folder) is
+/// scanned as long as it is one itself, and leaves the index with it.
+#[test]
+fn removing_a_folder_that_another_would_skip_drops_its_files() {
+    let root = temp_workspace("removed-skipped", &[("schema.gsql", SCHEMA)]);
+    let build = root.join("build");
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(
+        build.join("copy.gsql"),
+        SCHEMA.replace("Person", "Ghost"),
+    )
+    .unwrap();
+    let mut client = Client::start(&root);
+    client.indexed();
+    client.change_folders(&[&build], &[]);
+    client.indexed();
+    let added = symbol_uris(&mut client, "Ghost");
+    client.change_folders(&[], &[&build]);
+    let removed = symbol_uris(&mut client, "Ghost");
+    let person = symbol_uris(&mut client, "Person");
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(added.len(), 1);
+    assert_eq!(removed, Vec::<String>::new());
+    assert_eq!(person.len(), 1);
+    client.shutdown();
+}
+
 const FORMATS_QUERY: &str = concat!(
     "CREATE QUERY q() FOR GRAPH Social {\n",
     "  SumAccum<INT> @@count;\n",

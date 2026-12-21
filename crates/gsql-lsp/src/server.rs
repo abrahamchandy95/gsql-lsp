@@ -27,10 +27,157 @@ use crate::uri;
 use crate::util::push_unique;
 use crate::workspace::{self, FileIndex, Workspace};
 
+/// What a scan of workspace folders found.
+struct Scan {
+    /// The folders that were scanned.
+    roots: Vec<PathBuf>,
+    /// The number of the last change on disk when the scan began (see
+    /// `Server::changed_in_scan`).
+    began: u64,
+    files: Vec<FileIndex>,
+    /// The files (by key) that were left out for the limit on their number.
+    left_out: HashSet<String>,
+    /// What was left out, if anything.
+    warning: Option<String>,
+}
+
+impl Scan {
+    /// Indexes the files that a scan of `roots` reports.
+    fn of(
+        roots: Vec<PathBuf>,
+        began: u64,
+        report: workspace::ScanReport,
+        encoding: PositionEncoding,
+    ) -> Scan {
+        Scan {
+            roots,
+            began,
+            files: workspace::index_files(&report.files, encoding)
+                .into_iter()
+                .flatten()
+                .collect(),
+            left_out: report
+                .left_out
+                .iter()
+                .map(|path| uri::key(&uri::from_path(path)))
+                .collect(),
+            warning: report.warning(),
+        }
+    }
+}
+
 enum Event {
     Message(Message),
-    Indexed(Vec<FileIndex>, Option<String>),
+    Indexed(Scan),
+    /// The indexer has read files that changed on disk (see
+    /// `Server::merge_changes`).
+    Changed,
     Eof,
+}
+
+/// A file that the client saw change on disk.
+struct FileChange {
+    uri: String,
+    /// `None` when the file was deleted.
+    path: Option<PathBuf>,
+}
+
+/// Files that changed on disk, in the order the client named them, each with
+/// its index as it is now (`None`: deleted, or it cannot be read).
+type Reindexed = Vec<(FileChange, Option<FileIndex>)>;
+
+/// Reads the files again, on several threads (see `workspace::index_files`).
+fn index_changes(
+    mut changes: Vec<FileChange>,
+    encoding: PositionEncoding,
+) -> Reindexed {
+    // A file larger than scans index leaves the index like a deleted one.
+    for change in &mut changes {
+        if change
+            .path
+            .as_deref()
+            .is_some_and(workspace::too_large)
+        {
+            change.path = None;
+        }
+    }
+    let paths: Vec<PathBuf> = changes
+        .iter()
+        .filter_map(|change| change.path.clone())
+        .collect();
+    let mut indexes = workspace::index_files(&paths, encoding).into_iter();
+    changes
+        .into_iter()
+        .map(|change| {
+            let index = change
+                .path
+                .as_ref()
+                .and_then(|_| indexes.next().flatten());
+            (change, index)
+        })
+        .collect()
+}
+
+/// The thread that indexes again the files that changed on disk, so that
+/// the one that answers the client does not wait for the disk and the
+/// parser. It takes what one notification names after the other: what was
+/// read last is merged last.
+struct Indexer {
+    changes: Sender<Vec<FileChange>>,
+    reindexed: mpsc::Receiver<Reindexed>,
+    /// How many notifications were given whose files are not merged yet.
+    running: usize,
+}
+
+impl Indexer {
+    /// Starts the thread; `None` when the system has none to give.
+    fn start(
+        events: Sender<Event>,
+        encoding: PositionEncoding,
+    ) -> Option<Indexer> {
+        let (changes, given) = mpsc::channel::<Vec<FileChange>>();
+        let (read, reindexed) = mpsc::channel();
+        thread::Builder::new()
+            .name("gsql-lsp-indexer".into())
+            .stack_size(crate::STACK_SIZE)
+            .spawn(move || {
+                for changes in given {
+                    // The files first, then the word that they are there.
+                    if read
+                        .send(index_changes(changes, encoding))
+                        .is_err()
+                        || events.send(Event::Changed).is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Indexer {
+            changes,
+            reindexed,
+            running: 0,
+        })
+    }
+
+    /// The files of the next notification: once they are read with `wait`,
+    /// else if they are read already.
+    fn take(&mut self, wait: bool) -> Option<Reindexed> {
+        let reindexed = if !wait {
+            self.reindexed.try_recv().ok()
+        } else if self.running > 0 {
+            self.reindexed.recv().ok()
+        } else {
+            return None;
+        };
+        match &reindexed {
+            Some(_) => self.running = self.running.saturating_sub(1),
+            // (The thread is gone, and what it was reading with it.)
+            None if wait => self.running = 0,
+            None => {}
+        }
+        reindexed
+    }
 }
 
 /// How long the client has to be silent before an edit that leaves syntax
@@ -78,6 +225,16 @@ fn changes_what_is_analyzed(method: &str) -> bool {
     )
 }
 
+/// Notifications that take files out of the index, or put one in as it is
+/// on disk now: what is still being read of the files that changed on disk
+/// is merged first (see `Server::await_changes`), not over it afterwards.
+fn changes_what_is_indexed(method: &str) -> bool {
+    matches!(
+        method,
+        "textDocument/didClose" | "workspace/didChangeWorkspaceFolders"
+    )
+}
+
 struct OpenDocument {
     document: Document,
     analysis: Analysis,
@@ -91,6 +248,10 @@ struct OpenDocument {
     tokens_sent: Option<u64>,
     /// The loose project folder last indexed for the document.
     loose_dir: Option<PathBuf>,
+    /// A scan found the file of the document: it was in the index when the
+    /// document was opened, or a scan of workspace folders has found it
+    /// since. (By whatever path: see `Workspace::scans`.)
+    scanned: bool,
 }
 
 impl OpenDocument {
@@ -153,6 +314,20 @@ pub struct Server<W: Write> {
     taken: u64,
     /// How many times in a row `settle` gave way to input.
     gave_way: u8,
+    /// Started when files first change on disk.
+    indexer: Option<Indexer>,
+    /// Files (by key) that were read again or dropped while workspace
+    /// folders were being scanned, each with its number in the order of
+    /// those changes: a scan that began before does not bring the file
+    /// back as it read it.
+    changed_in_scan: HashMap<String, u64>,
+    /// The number of the last of those changes.
+    last_change_in_scan: u64,
+    /// Files (by key) that the scans of workspace folders left out for the
+    /// limit on their number. They stay out of the index until their folder
+    /// is scanned again: of a folder that large, a scan chooses what is
+    /// indexed.
+    left_out: HashSet<String>,
     /// Folders of files opened outside every workspace folder, already searched for a schema.
     loose_dirs: HashSet<PathBuf>,
 }
@@ -230,10 +405,11 @@ pub fn run(reader: impl BufRead + Send + 'static, writer: impl Write) -> i32 {
                         return code;
                     }
                 }
-                Event::Indexed(files, warning) => {
+                Event::Indexed(scan) => {
                     server.flush_changes();
-                    server.on_indexed(files, warning);
+                    server.on_indexed(scan);
                 }
+                Event::Changed => server.merge_changes(),
                 Event::Eof => {
                     stopping = true;
                     break;
@@ -277,6 +453,10 @@ impl<W: Write> Server<W> {
             edited: Instant::now(),
             taken: 0,
             gave_way: 0,
+            indexer: None,
+            changed_in_scan: HashMap::new(),
+            last_change_in_scan: 0,
+            left_out: HashSet::new(),
             loose_dirs: HashSet::new(),
         }
     }
@@ -384,19 +564,24 @@ impl<W: Write> Server<W> {
     /// Handles one message; returns an exit code when the server should stop.
     fn handle(&mut self, message: Message) -> Option<i32> {
         // An edit is analyzed completely once the client is silent (see
-        // `settle`), or before a message that needs all of it.
+        // `settle`), or before a message that needs all of it. The files
+        // that changed on disk are read meanwhile (see `await_changes`).
         match &message {
             Message::Request { method, .. } => {
                 if needs_only_the_text(method) {
                     self.refresh();
                 } else {
                     self.flush_changes();
+                    self.await_changes();
                 }
             }
             Message::Notification { method, .. }
                 if changes_what_is_analyzed(method) =>
             {
                 self.flush_changes();
+                if changes_what_is_indexed(method) {
+                    self.await_changes();
+                }
             }
             _ => {}
         }
@@ -633,6 +818,12 @@ impl<W: Write> Server<W> {
                     item.text,
                     &mut self.parser,
                 );
+                // (Asked before the text takes the place of the file in
+                // the index; a document that is opened again keeps it.)
+                let scanned = match self.documents.get(&item.uri) {
+                    Some(open) => open.scanned,
+                    None => self.workspace.file(&item.uri).is_some(),
+                };
                 self.documents.insert(
                     item.uri.clone(),
                     OpenDocument {
@@ -642,6 +833,7 @@ impl<W: Write> Server<W> {
                         diagnostics: None,
                         tokens_sent: None,
                         loose_dir: None,
+                        scanned,
                     },
                 );
                 self.index_neighbours(&item.uri);
@@ -675,21 +867,33 @@ impl<W: Write> Server<W> {
                 };
                 let uri = params.text_document.uri;
                 let before = self.declarations(&uri);
-                self.documents.remove(&uri);
+                let scanned = self
+                    .documents
+                    .remove(&uri)
+                    .is_some_and(|open| open.scanned);
                 // Every loose project, not just this file's: after a `.gsqlroot` came
                 // or went, one may be left that no open file holds.
                 let dirs: Vec<PathBuf> =
                     self.loose_dirs.iter().cloned().collect();
                 let released = self.release_loose_projects(dirs);
-                // Fall back to the disk if a workspace folder or loose project holds it.
-                let path =
-                    uri::to_path(&uri).filter(|p| self.indexed_from_disk(p));
+                // Fall back to the disk where a scan finds the file: in a
+                // workspace folder or a loose project, not in a folder
+                // that scans skip, not left out for the limit of a scan,
+                // and no larger than scans index.
+                let path = uri::to_path(&uri).filter(|p| {
+                    let found =
+                        self.scanned_from_disk(p) && !self.is_left_out(&uri);
+                    (found || (scanned && self.indexed_from_disk(p)))
+                        && !workspace::too_large(p)
+                });
                 match path
                     .and_then(|p| workspace::index_file(&p, self.encoding))
                 {
                     Some(index) => self.workspace.update(index),
                     None => self.workspace.remove(&uri),
                 }
+                // (Read again, as a file that changed on disk.)
+                self.changed_on_disk(uri::key(&uri));
                 self.notify(
                     "textDocument/publishDiagnostics",
                     json!({ "uri": uri, "diagnostics": [] }),
@@ -703,10 +907,11 @@ impl<W: Write> Server<W> {
                 else {
                     return;
                 };
-                let mut changed = false;
+                let mut changes = Vec::new();
                 let open = self.open_keys();
                 for change in params.changes {
-                    if open.contains(&uri::key(&change.uri)) {
+                    let key = uri::key(&change.uri);
+                    if open.contains(&key) {
                         continue;
                     }
                     let Some(path) = uri::to_path(&change.uri) else {
@@ -715,26 +920,32 @@ impl<W: Write> Server<W> {
                     if !workspace::is_gsql_file(&path) {
                         continue;
                     }
-                    match change.kind {
-                        file_change::DELETED => {
-                            self.workspace.remove(&change.uri)
-                        }
-                        // Only files of the workspace or of a loose project are indexed.
-                        _ if !self.indexed_from_disk(&path) => {
-                            continue;
-                        }
-                        _ => {
-                            if let Some(index) =
-                                workspace::index_file(&path, self.encoding)
-                            {
-                                self.workspace.update(index);
-                            }
-                        }
+                    let deleted = change.kind == file_change::DELETED;
+                    if deleted {
+                        // (A file that comes back there is a new one.)
+                        self.left_out.remove(&key);
                     }
-                    changed = true;
+                    // Only what a scan of the workspace or of a loose
+                    // project finds is indexed: not a file in a folder
+                    // that scans skip, nor one that a scan left out for
+                    // its limit. (One that is in the index all the same is
+                    // read again: a scan reaches it through a link.)
+                    if !deleted
+                        && (!self.scanned_from_disk(&path)
+                            || self.left_out.contains(&key))
+                        && self.workspace.file(&change.uri).is_none()
+                    {
+                        continue;
+                    }
+                    changes.push(FileChange {
+                        uri: change.uri,
+                        path: (!deleted).then_some(path),
+                    });
                 }
-                if changed {
-                    self.publish_all();
+                // Read off this thread: a branch that is switched changes
+                // hundreds of files at once.
+                if !changes.is_empty() {
+                    self.reindex(changes);
                 }
             }
             "workspace/didChangeConfiguration" => {
@@ -758,6 +969,7 @@ impl<W: Write> Server<W> {
                 self.workspace
                     .roots
                     .retain(|r| !removed.contains(r));
+                self.forget_left_out(&removed);
                 self.drop_unheld(&removed);
                 let added: Vec<PathBuf> = params
                     .event
@@ -788,24 +1000,70 @@ impl<W: Write> Server<W> {
         self.workspace.start_indexing();
         let sender = self.events.clone();
         let encoding = self.encoding;
+        let began = self.last_change_in_scan;
         let spawned = thread::Builder::new()
             .name("gsql-lsp-indexer".into())
             .stack_size(crate::STACK_SIZE)
             .spawn(move || {
                 let report = workspace::scan_report(&roots);
-                let indexes: Vec<FileIndex> = report
-                    .files
-                    .iter()
-                    .filter_map(|p| workspace::index_file(p, encoding))
-                    .collect();
-                let _ =
-                    sender.send(Event::Indexed(indexes, report.warning()));
+                let scan = Scan::of(roots, began, report, encoding);
+                let _ = sender.send(Event::Indexed(scan));
             });
         if let Err(err) = spawned {
             self.workspace.finish_indexing();
             eprintln!(
                 "gsql-lsp: could not start the workspace indexer: {err}"
             );
+        }
+    }
+
+    /// Has the indexer read the files again; `merge` takes them.
+    fn reindex(&mut self, changes: Vec<FileChange>) {
+        if self.indexer.is_none() {
+            self.indexer = Indexer::start(self.events.clone(), self.encoding);
+        }
+        let changes = match &mut self.indexer {
+            Some(indexer) => match indexer.changes.send(changes) {
+                Ok(()) => {
+                    indexer.running += 1;
+                    return;
+                }
+                Err(mpsc::SendError(changes)) => changes,
+            },
+            None => changes,
+        };
+        // No thread to read them: this one does.
+        let reindexed = index_changes(changes, self.encoding);
+        self.merge(reindexed);
+    }
+
+    /// Merges the files that the indexer has read (it sent `Event::Changed`).
+    fn merge_changes(&mut self) {
+        let mut ready = Vec::new();
+        if let Some(indexer) = &mut self.indexer {
+            ready.extend(std::iter::from_fn(|| indexer.take(false)));
+        }
+        // (Nothing when `await_changes` took them meanwhile.)
+        if ready.is_empty() {
+            return;
+        }
+        self.flush_changes();
+        for reindexed in ready {
+            self.merge(reindexed);
+        }
+    }
+
+    /// Waits until the files that the client saw change are read, and merges
+    /// them. A request about the text is answered without them (as while the
+    /// workspace folders are scanned). One that reads the index is not: an
+    /// edit made from the places of a file as it was would break the file.
+    fn await_changes(&mut self) {
+        while let Some(reindexed) = self
+            .indexer
+            .as_mut()
+            .and_then(|indexer| indexer.take(true))
+        {
+            self.merge(reindexed);
         }
     }
 
@@ -838,15 +1096,17 @@ impl<W: Write> Server<W> {
         let previous = document.loose_dir.replace(dir.clone());
         if self.loose_dirs.insert(dir.clone()) {
             let open = self.open_keys();
-            for file in files {
-                if open.contains(&uri::key(&uri::from_path(&file))) {
-                    continue;
-                }
-                if let Some(index) =
-                    workspace::index_file(&file, self.encoding)
-                {
-                    self.workspace.update(index);
-                }
+            let files: Vec<PathBuf> = files
+                .into_iter()
+                .filter(|file| {
+                    !open.contains(&uri::key(&uri::from_path(file)))
+                })
+                .collect();
+            // On several threads, and this one waits: the document is
+            // analyzed with its project, and its colors come once.
+            let indexes = workspace::index_files(&files, self.encoding);
+            for index in indexes.into_iter().flatten() {
+                self.workspace.update(index);
             }
         }
         // A `.gsqlroot` came or went since: the document left its old project.
@@ -863,23 +1123,37 @@ impl<W: Write> Server<W> {
         (!self.workspace.roots.is_empty() && self.workspace.contains(path))
             || (!self.loose_dirs.is_empty()
                 && workspace::is_gsql_file(path)
-                && self.in_loose_project(path))
+                && self.in_loose_project(path, false))
+    }
+
+    /// Whether a scan of a workspace folder or of an indexed loose project
+    /// reaches the file: `indexed_from_disk`, with no folder on the way
+    /// that scans skip.
+    fn scanned_from_disk(&self, path: &Path) -> bool {
+        (!self.workspace.roots.is_empty() && self.workspace.scans(path))
+            || (!self.loose_dirs.is_empty()
+                && workspace::is_gsql_file(path)
+                && self.in_loose_project(path, true))
     }
 
     /// Whether an indexed loose project has the file: it is in the project's
-    /// folder, or anywhere below it when that folder has a `.gsqlroot`.
-    fn in_loose_project(&self, path: &Path) -> bool {
+    /// folder, or anywhere below it when that folder has a `.gsqlroot`. With
+    /// `scanned`: where the scan of that folder reaches.
+    fn in_loose_project(&self, path: &Path, scanned: bool) -> bool {
         let path = uri::resolve_dots(path);
         path.parent().is_some_and(|d| self.loose_dirs.contains(d))
             // Each marked folder above the file, nearest first.
             || std::iter::successors(workspace::marked_root(&path), |d| {
                 workspace::marked_root(d)
             })
-            .any(|d| self.loose_dirs.contains(&d))
+            .any(|d| {
+                self.loose_dirs.contains(&d)
+                    && (!scanned || workspace::scan_reaches(&d, &path))
+            })
     }
 
-    /// Drops the closed files under `dirs` that no workspace folder or loose project
-    /// holds. Returns whether any was dropped.
+    /// Drops the closed files under `dirs` that no scan of a workspace folder
+    /// or loose project finds any more. Returns whether any was dropped.
     fn drop_unheld(&mut self, dirs: &[PathBuf]) -> bool {
         if dirs.is_empty() {
             return false;
@@ -897,7 +1171,7 @@ impl<W: Write> Server<W> {
                 };
                 let is_open =
                     !open.is_empty() && open.contains(&uri::key(&f.uri));
-                !is_open && !self.indexed_from_disk(&path)
+                !is_open && !self.scanned_from_disk(&path)
             })
             .map(|f| f.uri.clone())
             .collect();
@@ -940,9 +1214,9 @@ impl<W: Write> Server<W> {
             .collect()
     }
 
-    fn on_indexed(&mut self, files: Vec<FileIndex>, warning: Option<String>) {
+    fn on_indexed(&mut self, scan: Scan) {
         self.workspace.finish_indexing();
-        if let Some(message) = warning {
+        if let Some(message) = scan.warning {
             self.notify(
                 "window/logMessage",
                 json!({ "type": 2, "message": message }),
@@ -951,15 +1225,114 @@ impl<W: Write> Server<W> {
         // (A log message: editors list standard error output as errors.)
         self.notify(
             "window/logMessage",
-            json!({ "type": 3, "message": format!("gsql-lsp: indexed {} GSQL files", files.len()) }),
+            json!({ "type": 3, "message": format!("gsql-lsp: indexed {} GSQL files", scan.files.len()) }),
         );
         let open = self.open_keys();
-        for index in files {
-            if !open.contains(&uri::key(&index.uri)) {
-                self.workspace.update(index);
+        // What this scan left out for its limit, in place of what an
+        // earlier scan of these folders did.
+        self.forget_left_out(&scan.roots);
+        self.left_out.extend(scan.left_out);
+        // A folder that left while it was scanned: its files are indexed as
+        // far as the scan of another folder or of a loose project finds
+        // them, as `drop_unheld` leaves those of a folder that was scanned
+        // before.
+        let left = scan
+            .roots
+            .iter()
+            .any(|root| !self.workspace.roots.contains(root));
+        let mut found_open = HashSet::new();
+        for index in scan.files {
+            let key = uri::key(&index.uri);
+            // The text of an open document wins, and so does what the file
+            // became since this scan began.
+            if open.contains(&key) {
+                found_open.insert(key);
+                continue;
+            }
+            let changed = self
+                .changed_in_scan
+                .get(&key)
+                .is_some_and(|&change| change > scan.began);
+            if changed
+                || (left
+                    && !uri::to_path(&index.uri)
+                        .is_some_and(|path| self.scanned_from_disk(&path)))
+            {
+                continue;
+            }
+            self.workspace.update(index);
+        }
+        // (For when they are closed: see `OpenDocument::scanned`.)
+        if !found_open.is_empty() {
+            for (uri, open) in &mut self.documents {
+                open.scanned |= found_open.contains(&uri::key(uri));
             }
         }
+        if !self.workspace.indexing() {
+            self.changed_in_scan.clear();
+        }
         self.publish_all();
+    }
+
+    /// Puts the files that changed on disk into the index as the indexer
+    /// read them. The text of an open document wins over its file.
+    fn merge(&mut self, reindexed: Reindexed) {
+        let open = self.open_keys();
+        let mut changed = false;
+        for (change, index) in reindexed {
+            let key = uri::key(&change.uri);
+            // (Opened since the client named it.)
+            if open.contains(&key) {
+                continue;
+            }
+            changed = true;
+            match index {
+                Some(index) => self.workspace.update(index),
+                None if change.path.is_none() => {
+                    self.workspace.remove(&change.uri)
+                }
+                // It cannot be read: as it was.
+                None => continue,
+            }
+            self.changed_on_disk(key);
+        }
+        if changed {
+            self.publish_all();
+        }
+    }
+
+    /// Whether a scan of a workspace folder left the file out for the limit
+    /// on their number (see `left_out`).
+    fn is_left_out(&self, uri: &str) -> bool {
+        !self.left_out.is_empty() && self.left_out.contains(&uri::key(uri))
+    }
+
+    /// Forgets the files under these folders that scans left out for
+    /// their limit: the folders have left, or are scanned again.
+    fn forget_left_out(&mut self, folders: &[PathBuf]) {
+        if self.left_out.is_empty() {
+            return;
+        }
+        // (As the keys spell them.)
+        let folders: Vec<PathBuf> = folders
+            .iter()
+            .map(|folder| PathBuf::from(uri::key(&uri::from_path(folder))))
+            .collect();
+        self.left_out.retain(|key| {
+            !folders
+                .iter()
+                .any(|folder| Path::new(key).starts_with(folder))
+        });
+    }
+
+    /// Notes that the file was read again or dropped, for the scans of
+    /// workspace folders that are under way (see `changed_in_scan`).
+    fn changed_on_disk(&mut self, key: String) {
+        if self.workspace.indexing() {
+            self.last_change_in_scan += 1;
+            self.changed_in_scan
+                .insert(key, self.last_change_in_scan);
+        }
     }
 
     /// The workspace-level declarations of a file, as indexed: when they
@@ -1454,35 +1827,186 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+    use crate::analysis::SymbolKind;
 
     const URI: &str = "file:///nonexistent-gsql-lsp-test/q.gsql";
     const QUERY: &str =
         "CREATE QUERY q(INT x) {\n  INT total = x;\n  PRINT total;\n}\n";
 
+    const SCHEMA: &str =
+        "CREATE VERTEX Person (PRIMARY_ID id STRING, name STRING)\n";
+
+    /// `SCHEMA` with another name for its vertex type.
+    fn schema_of(vertex: &str) -> String {
+        SCHEMA.replace("Person", vertex)
+    }
+
+    /// A folder of GSQL files, removed when the test ends.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str, files: &[(&str, &str)]) -> Folder {
+            let dir = std::env::temp_dir()
+                .join(format!("gsql-server-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let folder = Folder(dir);
+            for (file, text) in files {
+                folder.write(file, text);
+            }
+            folder
+        }
+
+        fn write(&self, file: &str, text: &str) {
+            let path = self.0.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn remove(&self, file: &str) {
+            std::fs::remove_file(self.0.join(file)).unwrap();
+        }
+
+        fn uri(&self, file: &str) -> String {
+            uri::from_path(&self.0.join(file))
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A server and the count of the messages read for it, as in `run`.
     struct Session {
         server: Server<Vec<u8>>,
         sent: Arc<AtomicU64>,
+        events: mpsc::Receiver<Event>,
     }
 
     impl Session {
-        /// With `QUERY` open, and its diagnostics published.
-        fn new() -> Session {
-            let (events, _) = mpsc::channel();
+        /// With the workspace `folders`, once they are indexed.
+        fn in_folders(folders: &[&Folder]) -> Session {
+            let mut session = Session::start(folders);
+            session.scanned();
+            session
+        }
+
+        /// With the workspace `folders`, which are still to be scanned.
+        fn start(folders: &[&Folder]) -> Session {
+            let paths: Vec<&Path> = folders
+                .iter()
+                .map(|f| f.0.as_path())
+                .collect();
+            Session::start_at(&paths)
+        }
+
+        /// As `start`, with the workspace folders at these paths.
+        fn start_at(folders: &[&Path]) -> Session {
+            let (events, receiver) = mpsc::channel();
             let mut session = Session {
                 server: Server::new(Vec::new(), events),
                 sent: Arc::new(AtomicU64::new(0)),
+                events: receiver,
             };
-            session
-                .take(request("initialize", json!({ "capabilities": {} })));
+            session.take(request(
+                "initialize",
+                json!({ "capabilities": {}, "workspaceFolders": folders_at(folders) }),
+            ));
             session.take(notification("initialized", json!({})));
-            let document = json!({ "uri": URI, "languageId": "gsql", "version": 1, "text": QUERY });
-            session.take(notification(
+            session
+        }
+
+        /// Every scan of workspace folders that runs ends, and is merged.
+        fn scanned(&mut self) {
+            while self.server.workspace.indexing() {
+                self.event();
+            }
+        }
+
+        /// The client adds and removes workspace folders.
+        fn change_folders(&mut self, added: &[&Path], removed: &[&Path]) {
+            let event = json!({ "added": folders_at(added), "removed": folders_at(removed) });
+            self.take(notification(
+                "workspace/didChangeWorkspaceFolders",
+                json!({ "event": event }),
+            ));
+        }
+
+        /// With `QUERY` open, and its diagnostics published.
+        fn new() -> Session {
+            let mut session = Session::in_folders(&[]);
+            session.open(URI, QUERY);
+            assert_eq!(published(&session.written()), [(1, 0)]);
+            session
+        }
+
+        /// How many notifications of changed files are not merged yet.
+        fn running(&self) -> usize {
+            self.server
+                .indexer
+                .as_ref()
+                .map_or(0, |indexer| indexer.running)
+        }
+
+        /// The next event that is not a message, handled as in `run`.
+        fn event(&mut self) {
+            let event = self.next_event();
+            self.handle_event(event);
+        }
+
+        /// The next event that is not a message arrives: the server has
+        /// not seen it yet.
+        fn next_event(&mut self) -> Event {
+            self.events
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap_or_else(|_| panic!("no event"))
+        }
+
+        /// The next scan of workspace folders ends: the server has not
+        /// seen what it found yet. (What else arrives before is handled.)
+        fn next_scan(&mut self) -> Event {
+            loop {
+                match self.next_event() {
+                    scan @ Event::Indexed(_) => return scan,
+                    other => self.handle_event(other),
+                }
+            }
+        }
+
+        /// The server handles an event that is not a message, as in `run`.
+        fn handle_event(&mut self, event: Event) {
+            match event {
+                Event::Indexed(scan) => {
+                    self.server.flush_changes();
+                    self.server.on_indexed(scan);
+                }
+                Event::Changed => self.server.merge_changes(),
+                _ => panic!("not an event of the indexers"),
+            }
+        }
+
+        fn open(&mut self, uri: &str, text: &str) {
+            let document = json!({ "uri": uri, "languageId": "gsql", "version": 1, "text": text });
+            self.take(notification(
                 "textDocument/didOpen",
                 json!({ "textDocument": document }),
             ));
-            assert_eq!(published(&session.written()), [(1, 0)]);
-            session
+        }
+
+        fn close(&mut self, uri: &str) {
+            self.take(notification(
+                "textDocument/didClose",
+                json!({ "textDocument": { "uri": uri } }),
+            ));
+        }
+
+        /// Whether the index has a vertex type of this name.
+        fn knows(&self, vertex: &str) -> bool {
+            self.server
+                .workspace
+                .declares(&[SymbolKind::VertexType], vertex)
         }
 
         /// A message arrives and the server handles it.
@@ -1567,6 +2091,835 @@ mod tests {
                 _ => None,
             })
             .expect("a response")
+    }
+
+    /// The client saw these files change on disk (2), or saw them deleted (3).
+    fn files_changed(uris: &[String], kind: u8) -> Message {
+        let changes: Vec<Value> = uris
+            .iter()
+            .map(|uri| json!({ "uri": uri, "type": kind }))
+            .collect();
+        notification(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": changes }),
+        )
+    }
+
+    fn workspace_symbols() -> Message {
+        request("workspace/symbol", json!({ "query": "" }))
+    }
+
+    /// The workspace folders at these paths, as the client names them.
+    fn folders_at(paths: &[&Path]) -> Vec<Value> {
+        paths
+            .iter()
+            .map(|path| json!({ "uri": uri::from_path(path), "name": "f" }))
+            .collect()
+    }
+
+    #[test]
+    fn a_request_about_the_text_does_not_wait_for_files_changed_on_disk() {
+        let folder = Folder::new(
+            "text-first",
+            &[("schema.gsql", SCHEMA), ("q.gsql", QUERY)],
+        );
+        let mut session = Session::in_folders(&[&folder]);
+        assert!(session.knows("Person"));
+        session.open(&folder.uri("q.gsql"), QUERY);
+        folder.write("schema.gsql", &schema_of("Human"));
+        session.take(files_changed(&[folder.uri("schema.gsql")], 2));
+        session.written();
+        session.take(request(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": { "uri": folder.uri("q.gsql") } }),
+        ));
+        // Answered while the file is read off this thread: the index is as
+        // it was.
+        assert_eq!(result(&session.written())[0]["name"], "q");
+        assert!(session.knows("Person"));
+        // A request that reads the index waits for the file.
+        session.take(workspace_symbols());
+        assert!(session.knows("Human"));
+        assert!(!session.knows("Person"));
+        let symbols = session.written();
+        let names: Vec<&str> = result(&symbols)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|symbol| symbol["name"].as_str())
+            .collect();
+        assert!(names.contains(&"Human"), "{names:?}");
+    }
+
+    #[test]
+    fn a_request_that_reads_the_index_does_not_wait_for_a_scan() {
+        let folder = Folder::new("scanning", &[("schema.gsql", SCHEMA)]);
+        let mut session = Session::start(&[&folder]);
+        session.take(workspace_symbols());
+        // Answered from what is indexed so far, as ever.
+        assert!(session.server.workspace.indexing());
+        assert!(!session.knows("Person"));
+        session.event();
+        assert!(session.knows("Person"));
+    }
+
+    #[test]
+    fn files_changed_on_disk_are_merged_when_the_indexer_has_read_them() {
+        let folder = Folder::new("merged", &[("schema.gsql", SCHEMA)]);
+        let mut session = Session::in_folders(&[&folder]);
+        folder.write("schema.gsql", &schema_of("Human"));
+        session.take(files_changed(&[folder.uri("schema.gsql")], 2));
+        assert_eq!(session.running(), 1);
+        // No request asks: the indexer says when it is done.
+        session.event();
+        assert_eq!(session.running(), 0);
+        assert!(session.knows("Human"));
+        assert!(!session.knows("Person"));
+    }
+
+    #[test]
+    fn a_document_opened_while_its_file_is_read_keeps_its_text() {
+        let folder = Folder::new("open-wins", &[("schema.gsql", SCHEMA)]);
+        let mut session = Session::in_folders(&[&folder]);
+        folder.write("schema.gsql", &schema_of("Human"));
+        session.take(files_changed(&[folder.uri("schema.gsql")], 2));
+        session.open(&folder.uri("schema.gsql"), &schema_of("Robot"));
+        session.take(workspace_symbols());
+        assert!(session.knows("Robot"));
+        assert!(!session.knows("Human"));
+    }
+
+    #[test]
+    fn a_document_closed_while_its_file_is_read_is_indexed_as_it_is_then() {
+        let folder = Folder::new("closed", &[("schema.gsql", SCHEMA)]);
+        let mut session = Session::in_folders(&[&folder]);
+        let schema = folder.uri("schema.gsql");
+        folder.write("schema.gsql", &schema_of("Human"));
+        session.take(files_changed(std::slice::from_ref(&schema), 2));
+        session.open(&schema, &schema_of("Robot"));
+        // Saved from the editor (which the server is not told of while the
+        // document is open), then closed.
+        folder.write("schema.gsql", &schema_of("Android"));
+        session.close(&schema);
+        session.take(workspace_symbols());
+        assert!(session.knows("Android"));
+        assert!(!session.knows("Human") && !session.knows("Robot"));
+    }
+
+    #[test]
+    fn files_of_a_folder_that_left_while_they_were_read_are_not_indexed() {
+        let kept = Folder::new("kept", &[("schema.gsql", SCHEMA)]);
+        let gone =
+            Folder::new("gone", &[("other.gsql", &schema_of("Robot"))]);
+        let mut session = Session::in_folders(&[&kept, &gone]);
+        assert!(session.knows("Robot"));
+        gone.write("other.gsql", &schema_of("Android"));
+        session.take(files_changed(&[gone.uri("other.gsql")], 2));
+        session.change_folders(&[], &[&gone.0]);
+        session.take(workspace_symbols());
+        assert!(session.knows("Person"));
+        assert!(!session.knows("Robot") && !session.knows("Android"));
+    }
+
+    #[test]
+    fn a_file_deleted_after_it_changed_leaves_the_index() {
+        let folder = Folder::new(
+            "deleted",
+            &[("schema.gsql", SCHEMA), ("other.gsql", &schema_of("Robot"))],
+        );
+        let mut session = Session::in_folders(&[&folder]);
+        assert!(session.knows("Robot"));
+        let other = [folder.uri("other.gsql")];
+        folder.write("other.gsql", &schema_of("Android"));
+        session.take(files_changed(&other, 2));
+        folder.remove("other.gsql");
+        session.take(files_changed(&other, 3));
+        session.take(workspace_symbols());
+        assert!(session.knows("Person"));
+        assert!(!session.knows("Robot") && !session.knows("Android"));
+    }
+
+    #[test]
+    fn deleted_and_changed_files_of_one_notification_are_kept_apart() {
+        let folder = Folder::new(
+            "mixed",
+            &[
+                ("a.gsql", &schema_of("Robot")),
+                ("b.gsql", &schema_of("Android")),
+                ("c.gsql", &schema_of("Cyborg")),
+            ],
+        );
+        let mut session = Session::in_folders(&[&folder]);
+        folder.remove("a.gsql");
+        folder.write("b.gsql", &schema_of("Golem"));
+        folder.remove("c.gsql");
+        let changes = json!([
+            { "uri": folder.uri("a.gsql"), "type": 3 },
+            { "uri": folder.uri("b.gsql"), "type": 2 },
+            { "uri": folder.uri("c.gsql"), "type": 3 },
+        ]);
+        session.take(notification(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": changes }),
+        ));
+        session.take(workspace_symbols());
+        assert!(session.knows("Golem"));
+        for vertex in ["Robot", "Android", "Cyborg"] {
+            assert!(!session.knows(vertex), "{vertex}");
+        }
+    }
+
+    #[test]
+    fn files_changed_again_before_they_were_read_are_indexed_as_they_are() {
+        let folder = Folder::new(
+            "again",
+            &[("schema.gsql", SCHEMA), ("other.gsql", &schema_of("Robot"))],
+        );
+        let mut session = Session::in_folders(&[&folder]);
+        let other = [folder.uri("other.gsql")];
+        for vertex in ["Android", "Cyborg", "Golem"] {
+            folder.write("other.gsql", &schema_of(vertex));
+            session.take(files_changed(&other, 2));
+        }
+        session.take(workspace_symbols());
+        assert!(session.knows("Golem"));
+        for vertex in ["Robot", "Android", "Cyborg"] {
+            assert!(!session.knows(vertex), "{vertex}");
+        }
+    }
+
+    #[test]
+    fn a_file_changed_in_a_folder_that_scans_skip_is_not_indexed() {
+        let folder = Folder::new(
+            "skipped",
+            &[
+                ("schema.gsql", SCHEMA),
+                ("src/kept.gsql", &schema_of("Kept")),
+                ("build/copy.gsql", &schema_of("Built")),
+                (".cache/old.gsql", &schema_of("Hidden")),
+                ("src/node_modules/dep.gsql", &schema_of("Dependency")),
+            ],
+        );
+        let mut session = Session::in_folders(&[&folder]);
+        let skipped = ["Built", "Hidden", "Dependency"];
+        assert!(session.knows("Kept"));
+        for vertex in skipped {
+            assert!(!session.knows(vertex), "{vertex} after the scan");
+        }
+        // A build writes its copies again, and a new one; a source changes.
+        folder.write("build/new.gsql", &schema_of("New"));
+        folder.write("src/kept.gsql", &schema_of("Changed"));
+        let changed = [
+            folder.uri("build/copy.gsql"),
+            folder.uri(".cache/old.gsql"),
+            folder.uri("src/node_modules/dep.gsql"),
+            folder.uri("build/new.gsql"),
+            folder.uri("src/kept.gsql"),
+        ];
+        session.take(files_changed(&changed, 2));
+        session.take(workspace_symbols());
+        assert!(session.knows("Changed"));
+        for vertex in skipped.into_iter().chain(["New", "Kept"]) {
+            assert!(!session.knows(vertex), "{vertex} after the change");
+        }
+    }
+
+    /// A scan follows a link into a folder that it skips under its own
+    /// name: what it indexed there stays up to date, however the client
+    /// spells the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_a_scan_reached_through_a_link_is_read_again_when_it_changes()
+     {
+        let folder = Folder::new(
+            "linked",
+            &[
+                ("schema.gsql", SCHEMA),
+                ("build/v3/a.gsql", &schema_of("Linked")),
+            ],
+        );
+        std::os::unix::fs::symlink(
+            folder.0.join("build/v3"),
+            folder.0.join("latest"),
+        )
+        .unwrap();
+        let mut session = Session::in_folders(&[&folder]);
+        assert!(session.knows("Linked"));
+        // By the name of the folder itself, then through the link.
+        for (file, vertex) in
+            [("build/v3/a.gsql", "Again"), ("latest/a.gsql", "Thrice")]
+        {
+            folder.write("build/v3/a.gsql", &schema_of(vertex));
+            session.take(files_changed(&[folder.uri(file)], 2));
+            session.take(workspace_symbols());
+            assert!(session.knows(vertex), "{vertex}");
+        }
+        assert!(!session.knows("Linked") && !session.knows("Again"));
+        // A new file there is found through the link, as by a scan.
+        folder.write("build/v3/new.gsql", &schema_of("New"));
+        session.take(files_changed(&[folder.uri("latest/new.gsql")], 1));
+        session.take(workspace_symbols());
+        assert!(session.knows("New"));
+    }
+
+    #[test]
+    fn a_file_changed_in_a_skipped_folder_of_a_marked_project_is_not_indexed()
+    {
+        let project = Folder::new(
+            "marked",
+            &[
+                (".gsqlroot", ""),
+                ("schema.gsql", SCHEMA),
+                ("queries/q.gsql", QUERY),
+                ("build/copy.gsql", &schema_of("Built")),
+            ],
+        );
+        // No workspace folder: the marked folder above the document is
+        // scanned when it is opened.
+        let mut session = Session::in_folders(&[]);
+        session.open(&project.uri("queries/q.gsql"), QUERY);
+        assert!(session.knows("Person"));
+        assert!(!session.knows("Built"));
+        project.write("schema.gsql", &schema_of("Human"));
+        let changed =
+            [project.uri("build/copy.gsql"), project.uri("schema.gsql")];
+        session.take(files_changed(&changed, 2));
+        session.take(workspace_symbols());
+        assert!(session.knows("Human"));
+        assert!(!session.knows("Built"));
+    }
+
+    #[test]
+    fn a_file_changed_in_a_workspace_folder_named_like_a_skipped_one_is_indexed()
+     {
+        let folder = Folder::new(
+            "named-build",
+            &[
+                ("schema.gsql", SCHEMA),
+                ("build/gen.gsql", &schema_of("Built")),
+            ],
+        );
+        // The build folder is a workspace folder of its own: it is scanned.
+        let build = folder.0.join("build");
+        let mut session = Session::start_at(&[&folder.0, &build]);
+        session.scanned();
+        assert!(session.knows("Built"));
+        folder.write("build/gen.gsql", &schema_of("Rebuilt"));
+        session.take(files_changed(&[folder.uri("build/gen.gsql")], 2));
+        session.take(workspace_symbols());
+        assert!(session.knows("Rebuilt"));
+        assert!(!session.knows("Built"));
+    }
+
+    #[test]
+    fn a_file_that_grew_larger_than_scans_index_leaves_the_index() {
+        let folder = Folder::new(
+            "grown",
+            &[("schema.gsql", SCHEMA), ("big.gsql", &schema_of("Big"))],
+        );
+        let mut session = Session::in_folders(&[&folder]);
+        assert!(session.knows("Big"));
+        // 9 MB: more than the 8 MB up to which scans index a file.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(folder.0.join("big.gsql"))
+            .unwrap();
+        file.set_len(9 * 1024 * 1024).unwrap();
+        drop(file);
+        session.take(files_changed(&[folder.uri("big.gsql")], 2));
+        session.take(workspace_symbols());
+        assert!(session.knows("Person"));
+        assert!(!session.knows("Big"));
+    }
+
+    #[test]
+    fn a_scan_does_not_bring_back_a_file_as_it_was_before_it_changed() {
+        let folder = Folder::new("scan-late", &[("schema.gsql", SCHEMA)]);
+        let mut session = Session::start(&[&folder]);
+        // The scan has read the file as it was; the server has yet to see
+        // what it found.
+        let scan = session.next_scan();
+        folder.write("schema.gsql", &schema_of("Human"));
+        session.take(files_changed(&[folder.uri("schema.gsql")], 2));
+        session.take(workspace_symbols());
+        assert!(session.knows("Human"));
+        session.handle_event(scan);
+        assert!(session.knows("Human"));
+        assert!(!session.knows("Person"));
+        // With no scan under way, nothing is remembered.
+        assert!(session.server.changed_in_scan.is_empty());
+    }
+
+    #[test]
+    fn a_scan_that_began_after_a_file_changed_indexes_it() {
+        let kept = Folder::new("scan-first", &[("schema.gsql", SCHEMA)]);
+        let back = Folder::new(
+            "scan-second",
+            &[("other.gsql", &schema_of("Robot"))],
+        );
+        let mut session = Session::start(&[&kept, &back]);
+        // The first scan has read both folders; the server has yet to see
+        // what it found.
+        let first = session.next_scan();
+        back.write("other.gsql", &schema_of("Android"));
+        session.take(files_changed(&[back.uri("other.gsql")], 2));
+        session.take(workspace_symbols());
+        // The folder leaves and comes back: it is scanned again, now that
+        // the file has changed.
+        session.change_folders(&[], &[&back.0]);
+        assert!(!session.knows("Android"));
+        session.change_folders(&[&back.0], &[]);
+        let second = session.next_scan();
+        session.handle_event(second);
+        assert!(session.knows("Android"));
+        // The first scan does not bring the file back as it was.
+        session.handle_event(first);
+        assert!(session.knows("Android"));
+        assert!(!session.knows("Robot"));
+        assert!(session.knows("Person"));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_stays_as_a_scan_found_it() {
+        let folder = Folder::new(
+            "scan-unread",
+            &[("schema.gsql", SCHEMA), ("other.gsql", &schema_of("Robot"))],
+        );
+        let mut session = Session::start(&[&folder]);
+        let scan = session.next_scan();
+        // The client says that it changed, but what is there now cannot be
+        // read as a file (a folder of that name): nothing new is known of
+        // it.
+        folder.remove("other.gsql");
+        std::fs::create_dir(folder.0.join("other.gsql")).unwrap();
+        session.take(files_changed(&[folder.uri("other.gsql")], 2));
+        assert_eq!(session.running(), 1);
+        session.take(workspace_symbols());
+        session.handle_event(scan);
+        assert!(session.knows("Robot"));
+        session.take(files_changed(&[folder.uri("other.gsql")], 3));
+        session.take(workspace_symbols());
+        assert!(!session.knows("Robot"));
+    }
+
+    #[test]
+    fn a_scan_does_not_bring_back_a_file_that_was_deleted_since() {
+        let folder = Folder::new(
+            "scan-deleted",
+            &[("schema.gsql", SCHEMA), ("other.gsql", &schema_of("Robot"))],
+        );
+        let mut session = Session::start(&[&folder]);
+        let scan = session.next_scan();
+        folder.remove("other.gsql");
+        session.take(files_changed(&[folder.uri("other.gsql")], 3));
+        session.take(workspace_symbols());
+        session.handle_event(scan);
+        assert!(session.knows("Person"));
+        assert!(!session.knows("Robot"));
+    }
+
+    #[test]
+    fn a_scan_does_not_bring_back_a_file_as_it_was_before_it_was_saved_and_closed()
+     {
+        let folder = Folder::new("scan-closed", &[("schema.gsql", SCHEMA)]);
+        let mut session = Session::start(&[&folder]);
+        let scan = session.next_scan();
+        let schema = folder.uri("schema.gsql");
+        session.open(&schema, &schema_of("Human"));
+        folder.write("schema.gsql", &schema_of("Human"));
+        session.close(&schema);
+        assert!(session.knows("Human"));
+        session.handle_event(scan);
+        assert!(session.knows("Human"));
+        assert!(!session.knows("Person"));
+    }
+
+    #[test]
+    fn a_folder_scanned_again_is_indexed_whatever_changed_during_the_first_scan()
+     {
+        let folder = Folder::new("scan-again", &[("schema.gsql", SCHEMA)]);
+        let mut session = Session::start(&[&folder]);
+        let scan = session.next_scan();
+        folder.write("schema.gsql", &schema_of("Human"));
+        session.take(files_changed(&[folder.uri("schema.gsql")], 2));
+        session.take(workspace_symbols());
+        session.handle_event(scan);
+        // It changes once more, with no scan under way.
+        folder.write("schema.gsql", &schema_of("Golem"));
+        session.take(files_changed(&[folder.uri("schema.gsql")], 2));
+        session.take(workspace_symbols());
+        assert!(session.server.changed_in_scan.is_empty());
+        // The folder leaves and comes back: all of it is read again.
+        session.change_folders(&[], &[&folder.0]);
+        assert!(!session.knows("Golem"));
+        session.change_folders(&[&folder.0], &[]);
+        session.scanned();
+        assert!(session.knows("Golem"));
+    }
+
+    #[test]
+    fn the_files_of_a_folder_removed_while_it_was_scanned_are_not_indexed() {
+        let kept = Folder::new("scan-kept", &[("schema.gsql", SCHEMA)]);
+        let gone =
+            Folder::new("scan-gone", &[("other.gsql", &schema_of("Robot"))]);
+        let mut session = Session::start(&[&kept, &gone]);
+        session.change_folders(&[], &[&gone.0]);
+        session.scanned();
+        assert!(session.knows("Person"));
+        assert!(!session.knows("Robot"));
+    }
+
+    #[test]
+    fn a_folder_removed_and_added_again_while_it_was_scanned_is_indexed() {
+        let kept = Folder::new("scan-stays", &[("schema.gsql", SCHEMA)]);
+        let back =
+            Folder::new("scan-back", &[("other.gsql", &schema_of("Robot"))]);
+        let mut session = Session::start(&[&kept, &back]);
+        session.change_folders(&[], &[&back.0]);
+        session.change_folders(&[&back.0], &[]);
+        session.scanned();
+        assert!(session.knows("Person"));
+        assert!(session.knows("Robot"));
+    }
+
+    #[test]
+    fn a_nested_folder_removed_while_it_was_scanned_keeps_the_files_of_the_outer_one()
+     {
+        let outer = Folder::new(
+            "scan-outer",
+            &[
+                ("schema.gsql", SCHEMA),
+                ("sub/other.gsql", &schema_of("Robot")),
+            ],
+        );
+        let inner = outer.0.join("sub");
+        let mut session = Session::start_at(&[&outer.0, &inner]);
+        session.change_folders(&[], &[&inner]);
+        session.scanned();
+        assert!(session.knows("Person"));
+        assert!(session.knows("Robot"));
+    }
+
+    #[test]
+    fn a_document_closed_in_a_folder_that_scans_skip_leaves_the_index() {
+        let folder = Folder::new(
+            "closed-skipped",
+            &[
+                ("schema.gsql", SCHEMA),
+                ("build/copy.gsql", &schema_of("Built")),
+            ],
+        );
+        let mut session = Session::in_folders(&[&folder]);
+        assert!(!session.knows("Built"));
+        let copy = folder.uri("build/copy.gsql");
+        session.open(&copy, &schema_of("Built"));
+        // (The text of an open document is indexed wherever its file is.)
+        assert!(session.knows("Built"));
+        session.close(&copy);
+        assert!(session.knows("Person"));
+        assert!(!session.knows("Built"));
+        // Nor does it stay when it was opened twice over.
+        session.open(&copy, &schema_of("Built"));
+        session.open(&copy, &schema_of("Built"));
+        session.close(&copy);
+        assert!(!session.knows("Built"));
+    }
+
+    #[test]
+    fn a_document_closed_after_its_folder_left_leaves_the_index() {
+        let kept = Folder::new("closed-kept", &[("schema.gsql", SCHEMA)]);
+        let gone = Folder::new(
+            "closed-gone",
+            &[("other.gsql", &schema_of("Robot"))],
+        );
+        let mut session = Session::in_folders(&[&kept, &gone]);
+        let other = gone.uri("other.gsql");
+        session.open(&other, &schema_of("Robot"));
+        session.change_folders(&[], &[&gone.0]);
+        // Held while it is open, and no longer.
+        assert!(session.knows("Robot"));
+        session.close(&other);
+        assert!(session.knows("Person"));
+        assert!(!session.knows("Robot"));
+    }
+
+    #[test]
+    fn a_document_closed_over_a_file_larger_than_scans_index_leaves_the_index()
+     {
+        let folder = Folder::new(
+            "closed-large",
+            &[("schema.gsql", SCHEMA), ("big.gsql", &schema_of("Big"))],
+        );
+        // 9 MB: more than the 8 MB up to which scans index a file.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(folder.0.join("big.gsql"))
+            .unwrap();
+        file.set_len(9 * 1024 * 1024).unwrap();
+        drop(file);
+        let mut session = Session::in_folders(&[&folder]);
+        assert!(!session.knows("Big"));
+        let big = folder.uri("big.gsql");
+        session.open(&big, &schema_of("Big"));
+        assert!(session.knows("Big"));
+        session.close(&big);
+        assert!(session.knows("Person"));
+        assert!(!session.knows("Big"));
+    }
+
+    /// A scan follows a link into a folder that it skips under its own
+    /// name: a document of such a file stays indexed when it is closed,
+    /// whichever way it was opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_document_closed_where_a_scan_came_through_a_link_stays_indexed() {
+        let folder = Folder::new(
+            "closed-linked",
+            &[
+                ("schema.gsql", SCHEMA),
+                ("build/v3/a.gsql", &schema_of("Linked")),
+            ],
+        );
+        std::os::unix::fs::symlink(
+            folder.0.join("build/v3"),
+            folder.0.join("latest"),
+        )
+        .unwrap();
+        for file in ["build/v3/a.gsql", "latest/a.gsql"] {
+            // Opened once the scan is merged, then before it is.
+            for early in [false, true] {
+                let mut session = Session::start(&[&folder]);
+                let scan = session.next_scan();
+                if !early {
+                    session.handle_event(scan);
+                    session.open(&folder.uri(file), &schema_of("Edited"));
+                } else {
+                    session.open(&folder.uri(file), &schema_of("Edited"));
+                    session.handle_event(scan);
+                }
+                assert!(session.knows("Edited"), "{file} {early}");
+                session.close(&folder.uri(file));
+                // As it is on disk.
+                assert!(session.knows("Linked"), "{file} {early}");
+                assert!(!session.knows("Edited"), "{file} {early}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_files_of_a_removed_folder_that_another_would_skip_leave_the_index()
+    {
+        let outer = Folder::new(
+            "removed-skipped",
+            &[
+                ("schema.gsql", SCHEMA),
+                ("build/gen.gsql", &schema_of("Built")),
+                ("build/sub/more.gsql", &schema_of("More")),
+            ],
+        );
+        let build = outer.0.join("build");
+        // Removed once the scan is merged, then while it is under way.
+        for early in [false, true] {
+            let mut session = Session::start_at(&[&outer.0, &build]);
+            let scan = session.next_scan();
+            if !early {
+                session.handle_event(scan);
+                assert!(session.knows("Built") && session.knows("More"));
+                session.change_folders(&[], &[&build]);
+            } else {
+                session.change_folders(&[], &[&build]);
+                session.handle_event(scan);
+            }
+            // As a scan of the outer folder alone leaves it.
+            assert!(session.knows("Person"), "{early}");
+            assert!(!session.knows("Built"), "{early}");
+            assert!(!session.knows("More"), "{early}");
+        }
+    }
+
+    /// A folder outside the workspace, linked into it: a scan follows the
+    /// link, and so does what is known of its files afterwards.
+    #[cfg(unix)]
+    fn linked_from_outside(name: &str) -> (Folder, Folder) {
+        let root =
+            Folder::new(&format!("{name}-root"), &[("schema.gsql", SCHEMA)]);
+        let other = Folder::new(
+            &format!("{name}-other"),
+            &[
+                ("x.gsql", &schema_of("Outside")),
+                ("y.gsql", &schema_of("Other")),
+            ],
+        );
+        std::os::unix::fs::symlink(&other.0, root.0.join("ext")).unwrap();
+        (root, other)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_behind_a_link_out_of_the_workspace_is_indexed() {
+        let (root, other) = linked_from_outside("link-new");
+        let mut session = Session::in_folders(&[&root]);
+        assert!(session.knows("Outside") && session.knows("Other"));
+        other.write("new.gsql", &schema_of("Created"));
+        other.write("x.gsql", &schema_of("Changed"));
+        let changed = [root.uri("ext/new.gsql"), root.uri("ext/x.gsql")];
+        session.take(files_changed(&changed, 2));
+        session.take(workspace_symbols());
+        assert!(session.knows("Created"));
+        assert!(session.knows("Changed"));
+        assert!(!session.knows("Outside"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_document_closed_behind_a_link_out_of_the_workspace_stays_indexed() {
+        let (root, _other) = linked_from_outside("link-closed");
+        let mut session = Session::in_folders(&[&root]);
+        let x = root.uri("ext/x.gsql");
+        session.open(&x, &schema_of("Edited"));
+        session.close(&x);
+        // The file as it is on disk, and its neighbours as before.
+        assert!(session.knows("Outside"));
+        assert!(session.knows("Other"));
+        assert!(!session.knows("Edited"));
+    }
+
+    /// A scan does not follow a link that leads above the folder it scans
+    /// (the whole disk may be there): nor is a file indexed that is named
+    /// through such a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_named_through_a_link_above_the_workspace_is_not_indexed() {
+        let parent = Folder::new(
+            "link-above",
+            &[
+                ("ws/schema.gsql", SCHEMA),
+                ("sibling/s.gsql", &schema_of("Sibling")),
+            ],
+        );
+        let root = parent.0.join("ws");
+        std::os::unix::fs::symlink(&parent.0, root.join("up")).unwrap();
+        let mut session = Session::start_at(&[&root]);
+        session.scanned();
+        assert!(session.knows("Person"));
+        assert!(!session.knows("Sibling"));
+        let through = uri::from_path(&root.join("up/sibling/s.gsql"));
+        session.take(files_changed(std::slice::from_ref(&through), 2));
+        session.take(workspace_symbols());
+        assert!(!session.knows("Sibling"));
+        // Nor does it stay once a document of it is closed.
+        session.open(&through, &schema_of("Sibling"));
+        session.close(&through);
+        assert!(!session.knows("Sibling"));
+    }
+
+    /// A folder with `schema.gsql`, `in.gsql` (Robot) and `out.gsql`
+    /// (Android), as a scan leaves it that is past its limit with the last
+    /// of them.
+    fn scanned_past_its_limit(name: &str) -> (Folder, Session) {
+        let folder = Folder::new(
+            name,
+            &[
+                ("schema.gsql", SCHEMA),
+                ("in.gsql", &schema_of("Robot")),
+                ("out.gsql", &schema_of("Android")),
+            ],
+        );
+        let mut session = Session::start(&[&folder]);
+        // (In place of what the scan found: three files are within its
+        // limit.)
+        let _ = session.next_scan();
+        let report = workspace::ScanReport {
+            files: vec![
+                folder.0.join("in.gsql"),
+                folder.0.join("schema.gsql"),
+            ],
+            left_out: vec![folder.0.join("out.gsql")],
+            ..Default::default()
+        };
+        let encoding = session.server.encoding;
+        let scan = Scan::of(vec![folder.0.clone()], 0, report, encoding);
+        session.handle_event(Event::Indexed(scan));
+        assert!(session.knows("Person") && session.knows("Robot"));
+        assert!(!session.knows("Android"));
+        (folder, session)
+    }
+
+    #[test]
+    fn a_file_that_a_scan_left_out_for_its_limit_is_not_indexed_when_it_changes()
+     {
+        let (folder, mut session) = scanned_past_its_limit("limit-changed");
+        folder.write("in.gsql", &schema_of("Golem"));
+        folder.write("out.gsql", &schema_of("Cyborg"));
+        let changed = [folder.uri("in.gsql"), folder.uri("out.gsql")];
+        session.take(files_changed(&changed, 2));
+        session.take(workspace_symbols());
+        // What the scan indexed is read again; what it left out stays out.
+        assert!(session.knows("Golem"));
+        assert!(!session.knows("Cyborg"));
+    }
+
+    #[test]
+    fn a_document_of_a_file_that_a_scan_left_out_leaves_the_index_when_closed()
+     {
+        let (folder, mut session) = scanned_past_its_limit("limit-closed");
+        let out = folder.uri("out.gsql");
+        session.open(&out, &schema_of("Android"));
+        assert!(session.knows("Android"));
+        session.close(&out);
+        assert!(!session.knows("Android"));
+        // One of a file that the scan indexed stays.
+        let kept = folder.uri("in.gsql");
+        session.open(&kept, &schema_of("Edited"));
+        session.close(&kept);
+        assert!(session.knows("Robot"));
+    }
+
+    #[test]
+    fn a_new_file_is_none_that_a_scan_left_out() {
+        let (folder, mut session) = scanned_past_its_limit("limit-new");
+        folder.write("new.gsql", &schema_of("New"));
+        session.take(files_changed(&[folder.uri("new.gsql")], 1));
+        session.take(workspace_symbols());
+        assert!(session.knows("New"));
+        // Nor is one that was deleted and comes back.
+        let out = [folder.uri("out.gsql")];
+        folder.remove("out.gsql");
+        session.take(files_changed(&out, 3));
+        folder.write("out.gsql", &schema_of("Reborn"));
+        session.take(files_changed(&out, 1));
+        session.take(workspace_symbols());
+        assert!(session.knows("Reborn"));
+    }
+
+    #[test]
+    fn a_later_scan_of_a_folder_takes_the_place_of_the_first() {
+        let (folder, mut session) = scanned_past_its_limit("limit-later");
+        assert_eq!(session.server.left_out.len(), 1);
+        // The same folder again, and all of it this time.
+        let report = workspace::scan_report(std::slice::from_ref(&folder.0));
+        let encoding = session.server.encoding;
+        let scan = Scan::of(vec![folder.0.clone()], 0, report, encoding);
+        session.server.workspace.start_indexing();
+        session.handle_event(Event::Indexed(scan));
+        assert!(session.knows("Android"));
+        assert!(session.server.left_out.is_empty());
+    }
+
+    #[test]
+    fn a_folder_scanned_again_within_its_limit_is_indexed_whole() {
+        let (folder, mut session) = scanned_past_its_limit("limit-again");
+        // The folder leaves and comes back: this scan leaves nothing out.
+        assert_eq!(session.server.left_out.len(), 1);
+        session.change_folders(&[], &[&folder.0]);
+        assert!(session.server.left_out.is_empty());
+        session.change_folders(&[&folder.0], &[]);
+        session.scanned();
+        assert!(session.knows("Android"));
+        folder.write("out.gsql", &schema_of("Cyborg"));
+        session.take(files_changed(&[folder.uri("out.gsql")], 2));
+        session.take(workspace_symbols());
+        assert!(session.knows("Cyborg"));
     }
 
     /// `QUERY` with a variable more, and a statement that is half typed.
