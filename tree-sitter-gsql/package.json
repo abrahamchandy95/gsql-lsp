@@ -1,6 +1,6 @@
 {
   "name": "tree-sitter-gsql",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "TigerGraph GSQL grammar for tree-sitter",
   "type": "module",
   "repository": {
