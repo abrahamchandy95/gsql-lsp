@@ -178,9 +178,16 @@ check(vim.fn.executable(gsql.installed_path()) == 1, 'install_sync() has install
 -- Pinned version and update over an existing installation.
 ok, err = install({ version = '0.1.0' })
 check(ok, 'a pinned version (without the v) installs: ' .. tostring(err))
+messages = {}
 ok, err = install()
 check(ok, 'installing again (update) replaces the binary: ' .. tostring(err))
 check(vim.fn.filereadable(installed .. '.new') == 0, 'no staging file is left behind')
+local function warnings()
+  return vim.tbl_filter(function(m)
+    return m.level == vim.log.levels.WARN
+  end, messages)
+end
+check(#warnings() == 0, 'an update that is used gives no warning: ' .. vim.inspect(warnings()):gsub('%s+', ' '))
 
 -- Priority: setup cmd > PATH > installed > standard folders.
 local fake_dir = tmp .. '/pathbin'
@@ -188,8 +195,26 @@ vim.fn.mkdir(fake_dir, 'p')
 sh(('cp %s %s/gsql-lsp'):format(vim.fn.shellescape(installed), fake_dir))
 vim.env.PATH = fake_dir .. ':/usr/bin:/bin'
 check(gsql.resolve_server().origin == 'path', 'a binary on PATH wins over the installed one')
+-- An update then installs a server that no buffer uses: it says which copy stays in use.
+messages = {}
+ok, err = install()
+check(ok, 'an update still installs while another copy is on PATH: ' .. tostring(err))
+check(
+  #warnings() == 1 and warnings()[1].message:find(fake_dir .. '/gsql-lsp', 1, true) ~= nil,
+  'the update names the copy on PATH that stays in use: ' .. vim.inspect(warnings()):gsub('%s+', ' ')
+)
 gsql.config.cmd = { '/custom/gsql-lsp' }
 check(gsql.resolve_server().origin == 'setup' and gsql.server_command()[1] == '/custom/gsql-lsp', 'setup({ cmd }) wins over PATH')
+messages = {}
+ok = install()
+check(
+  ok and #warnings() == 1 and warnings()[1].message:find('/custom/gsql-lsp', 1, true) ~= nil,
+  '... and an update names the `cmd` of setup() that stays in use: ' .. vim.inspect(warnings()):gsub('%s+', ' ')
+)
+gsql.config.cmd = { installed }
+messages = {}
+ok = install()
+check(ok and #warnings() == 0, 'no warning when `cmd` is the installed copy: ' .. vim.inspect(warnings()):gsub('%s+', ' '))
 gsql.config.cmd = nil
 vim.env.PATH = '/usr/bin:/bin'
 vim.fn.delete(installed)

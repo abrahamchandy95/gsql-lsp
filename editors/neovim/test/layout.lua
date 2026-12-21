@@ -50,6 +50,21 @@ local function count(list, value)
   return n
 end
 
+-- A user's own after/ directory: the last entry of 'runtimepath', as in every configuration.
+local user_after = tmp .. '/user/after'
+vim.fn.mkdir(user_after .. '/ftplugin', 'p')
+vim.fn.mkdir(user_after .. '/lsp', 'p')
+vim.fn.writefile({ 'vim.bo.shiftwidth = 2' }, user_after .. '/ftplugin/gsql.lua')
+vim.fn.writefile({ "return { settings = { gsql = { format = { keywordCase = 'upper' } } } }" }, user_after .. '/lsp/gsql_lsp.lua')
+vim.opt.rtp:append(user_after)
+local function position(list, value)
+  for i, item in ipairs(list) do
+    if vim.fs.normalize(item) == vim.fs.normalize(value) then
+      return i
+    end
+  end
+end
+
 -- What the package manager does: the clone's root on 'runtimepath', then its plugin/ files.
 vim.opt.rtp:prepend(root)
 check(vim.fn.exists(':GsqlInstall') == 0, 'no commands before the plugin is sourced')
@@ -59,6 +74,8 @@ local gsql = require('gsql')
 check(gsql.plugin_dir == plugin, 'require("gsql") is the module in editors/neovim: ' .. gsql.plugin_dir)
 check(gsql.grammar_dir == root .. '/tree-sitter-gsql', 'the grammar is found relative to the repository root')
 check(count(vim.opt.rtp:get(), plugin) == 1, 'editors/neovim is on runtimepath exactly once')
+check(position(vim.opt.rtp:get(), plugin) == position(vim.opt.rtp:get(), root) + 1, '... right after the repository')
+check(position(vim.opt.rtp:get(), plugin) < position(vim.opt.rtp:get(), user_after), '... and before the after/ directories')
 vim.cmd('source ' .. root .. '/plugin/gsql.lua')
 package.loaded.gsql = nil
 require('gsql')
@@ -67,7 +84,82 @@ check(vim.fn.exists(':GsqlInstall') == 2 and vim.fn.exists(':GsqlUpdate') == 2 a
 check(vim.filetype.match({ filename = 'a.gsql' }) == 'gsql', 'ftdetect: *.gsql is detected')
 check(type(require('gsql.health').check) == 'function', 'require("gsql.health") resolves')
 check(#vim.treesitter.query.get_files('gsql', 'highlights') > 0, 'queries/gsql/highlights.scm is found')
-check(#vim.api.nvim_get_runtime_file('lsp/gsql_lsp.lua', true) == 1, 'lsp/gsql_lsp.lua is found')
+check(count(vim.api.nvim_get_runtime_file('lsp/gsql_lsp.lua', true), plugin .. '/lsp/gsql_lsp.lua') == 1, 'lsp/gsql_lsp.lua is found')
+
+-- Without a parser and without a C compiler, the first GSQL buffer says why it has no colors.
+local function parser_loads()
+  -- (Neovim 0.11 and later return nil for a missing parser; they do not raise an error.)
+  local ok, loaded = pcall(vim.treesitter.language.add, 'gsql')
+  return ok and loaded == true
+end
+check(not parser_loads(), 'the fresh copy has no parser')
+local notes, notify, compiler = {}, vim.notify, gsql.compiler
+vim.notify = function(message, level)
+  table.insert(notes, { message = message, level = level })
+end
+gsql.compiler = function() end
+gsql.setup({ lsp = false, install = false })
+vim.cmd('filetype plugin on')
+vim.fn.writefile({ 'LS' }, tmp .. '/first.gsql')
+vim.cmd('edit ' .. tmp .. '/first.gsql')
+vim.wait(500, function()
+  return #notes > 0
+end)
+check(
+  #notes == 1 and notes[1].level == vim.log.levels.WARN and notes[1].message:find('no C compiler', 1, true) ~= nil,
+  'a missing parser with no C compiler is reported once: ' .. vim.inspect(notes):gsub('%s+', ' ')
+)
+gsql.compiler = compiler
+vim.cmd('bwipeout!')
+
+-- A build that fails is reported once. It is not tried again at every start: only
+-- when the grammar has changed, or with :GsqlBuildParser.
+local failing_cc, cc_log, real_cc = tmp .. '/failing-cc', tmp .. '/cc.log', vim.env.CC
+vim.fn.writefile({ '#!/bin/sh', 'echo run >> ' .. vim.fn.shellescape(cc_log), 'echo "cannot compile" >&2', 'exit 1' }, failing_cc)
+vim.uv.fs_chmod(failing_cc, tonumber('755', 8))
+vim.env.CC = failing_cc
+local function attempts()
+  return vim.uv.fs_stat(cc_log) and #vim.fn.readfile(cc_log) or 0
+end
+local function wait_for(start)
+  local result
+  start(function(ok)
+    result = ok
+  end)
+  vim.wait(20000, function()
+    return result ~= nil
+  end)
+  return result
+end
+local function errors()
+  return vim.tbl_filter(function(note)
+    return note.level == vim.log.levels.ERROR
+  end, notes)
+end
+notes = {}
+check(wait_for(gsql.ensure_parser) == false and attempts() == 1, 'a build that fails is tried once')
+check(#errors() == 1 and errors()[1].message:find('cannot compile', 1, true) ~= nil, '... and reported with what the compiler said')
+check(wait_for(gsql.ensure_parser) == false and attempts() == 1 and #errors() == 1, '... and not tried again at the next start')
+check(#vim.api.nvim_get_runtime_file('parser/gsql.*', true) == 0, '... and what it leaves behind is not taken for a parser')
+notes = {}
+gsql.setup({ lsp = false, install = false })
+vim.cmd('edit ' .. tmp .. '/first.gsql')
+vim.wait(500, function()
+  return #notes > 0
+end)
+check(
+  attempts() == 1 and #notes == 1 and notes[1].level == vim.log.levels.WARN and notes[1].message:find(':GsqlBuildParser', 1, true) ~= nil,
+  '... but the first GSQL buffer says how to try again: ' .. vim.inspect(notes):gsub('%s+', ' ')
+)
+vim.cmd('bwipeout!')
+local parser_c = root .. '/tree-sitter-gsql/src/parser.c'
+local written = vim.uv.fs_stat(parser_c)
+vim.uv.fs_utime(parser_c, written.atime.sec, written.mtime.sec + 10)
+check(wait_for(gsql.ensure_parser) == false and attempts() == 2, '... until the grammar changes')
+vim.uv.fs_utime(parser_c, written.atime.sec, written.mtime.sec)
+check(wait_for(gsql.build_parser) == false and attempts() == 3, ':GsqlBuildParser always tries')
+vim.env.CC = real_cc
+vim.notify = notify
 
 -- The parser is built from tree-sitter-gsql/src/parser.c of the copy.
 local built
@@ -78,7 +170,8 @@ vim.wait(60000, function()
   return built ~= nil
 end)
 check(built and vim.uv.fs_stat(plugin .. '/parser/gsql.so') ~= nil, 'the parser builds into editors/neovim/parser')
-check(select(1, pcall(vim.treesitter.language.add, 'gsql')), 'the parser loads')
+check(wait_for(gsql.ensure_parser) == true and attempts() == 3, '... and a build that worked is not repeated')
+check(parser_loads(), 'the parser loads')
 
 -- ftplugin and highlighting through the runtimepath entry.
 vim.cmd('filetype plugin on')
@@ -86,11 +179,15 @@ vim.fn.writefile({ 'CREATE QUERY q() FOR GRAPH g {', '  PRINT 1;', '}' }, tmp ..
 vim.cmd('edit ' .. tmp .. '/q.gsql')
 check(vim.bo.filetype == 'gsql', 'filetype gsql')
 check(vim.bo.commentstring == '// %s', 'ftplugin ran')
+check(vim.bo.shiftwidth == 2, "the user's after/ftplugin/gsql.lua overrides the plugin's: shiftwidth=" .. vim.bo.shiftwidth)
 check(vim.treesitter.highlighter.active[vim.api.nvim_get_current_buf()] ~= nil, 'tree-sitter highlighting started')
 
 gsql.setup({ cmd = { 'gsql-lsp' } })
 check(vim.lsp.is_enabled('gsql_lsp'), 'setup() enables gsql_lsp')
 check(vim.lsp.config.gsql_lsp.filetypes[1] == 'gsql', 'the lsp config of editors/neovim is used')
+local settings = vim.lsp.config.gsql_lsp.settings.gsql
+check(settings.format.keywordCase == 'upper', "the user's after/lsp/gsql_lsp.lua overrides the plugin's: keywordCase=" .. tostring(settings.format.keywordCase))
+check(settings.inlayHints.enabled == true, '... and the other settings of the plugin stay')
 
 -- The real lazy.nvim, when given.
 local lazy = vim.env.LAZY_NVIM

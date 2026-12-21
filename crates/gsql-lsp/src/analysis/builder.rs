@@ -31,6 +31,7 @@ impl Analysis {
             names: Vec::new(),
             error_depth: 0,
             depth: 0,
+            held: std::cell::RefCell::new(None),
         };
         builder.push(ScopeKind::File, root);
         builder.declare(root);
@@ -190,6 +191,10 @@ struct Builder<'s> {
     error_depth: usize,
     /// How deep the declaration pass is in the tree.
     depth: usize,
+    /// The strings held by the names of the query last asked about (see
+    /// `flow::string_values`), with the id of the query's node: an edge
+    /// pattern labelled by a name asks, and a query can have hundreds.
+    held: std::cell::RefCell<Option<(usize, flow::StringValues)>>,
 }
 
 /// A top-level `CREATE` (not `ADD`, not `OR REPLACE`, not a function).
@@ -304,7 +309,11 @@ impl<'s> Builder<'s> {
             strict_create: false,
             altered: false,
         });
-        self.add_to_scope(scope, id);
+        // A declaration whose name is missing declares nothing in its scope: to
+        // get past a stray `END;` the parser reads it as one (`END` as the type).
+        if !self.analysis.symbols[id].name.is_empty() {
+            self.add_to_scope(scope, id);
+        }
         self.declarations
             .insert(self.analysis.symbols[id].name_span, id);
         id
@@ -1576,10 +1585,22 @@ impl<'s> Builder<'s> {
 
     /// Appends resolved string literals for `name`; returns false if unknown.
     fn held_edge_types(&self, name: Node, types: &mut Vec<String>) -> bool {
-        match flow::string_values(self.text(name), name, self.source) {
-            Some(held) => {
-                for edge in held {
-                    push_unique(types, edge);
+        let query = flow::scope_of(name);
+        let mut held = self.held.borrow_mut();
+        if held
+            .as_ref()
+            .is_none_or(|(id, _)| *id != query.id())
+        {
+            let values = flow::string_values(query, self.source);
+            *held = Some((query.id(), values));
+        }
+        let found = held
+            .as_ref()
+            .and_then(|(_, values)| values.get(self.text(name)));
+        match found {
+            Some(edges) => {
+                for edge in edges {
+                    push_unique(types, edge.clone());
                 }
                 true
             }
@@ -2746,6 +2767,35 @@ mod tests {
         );
         let (_, analysis) = Analysis::parse(&text);
         assert_eq!(alias_type(&analysis, "e"), Ty::Edge(Vec::new()));
+    }
+
+    /// The strings a name holds are searched in the whole query: once for the
+    /// query, not again for every edge pattern that is labelled by a name.
+    #[test]
+    fn edge_patterns_labelled_by_names_are_typed_in_one_pass() {
+        const PATTERNS: usize = 1000;
+        let mut text = format!("{SCHEMA}CREATE QUERY q() {{\n");
+        for i in 0..PATTERNS {
+            text.push_str(&format!(
+                "  SetAccum<STRING> @@types{i};\n  @@types{i} += \"follows\";\n"
+            ));
+        }
+        for i in 0..PATTERNS {
+            text.push_str(&format!(
+                "  R{i} = SELECT t FROM Person:s -(@@types{i}:e{i})- Person:t;\n"
+            ));
+        }
+        text.push_str("  PRINT R0;\n}\n");
+        let start = std::time::Instant::now();
+        let (_, analysis) = Analysis::parse(&text);
+        let elapsed = start.elapsed();
+        for alias in ["e0", "e999"] {
+            assert_eq!(
+                alias_type(&analysis, alias),
+                Ty::Edge(vec!["follows".into()])
+            );
+        }
+        assert!(elapsed.as_secs_f64() < 3.0, "took {elapsed:?}");
     }
 
     #[test]

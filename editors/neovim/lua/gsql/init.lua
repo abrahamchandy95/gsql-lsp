@@ -65,6 +65,26 @@ local NO_COMPILER = "no C compiler (cc, gcc or clang; or set $CC) found on PATH.
   .. "(macOS: `xcode-select --install`; Debian/Ubuntu: `apt install build-essential`; "
   .. "Windows: install LLVM/clang or MinGW gcc), or run `:TSInstall gsql` with nvim-treesitter."
 
+--- The modification time of the grammar's `parser.c`, as written to the mark
+--- that a failed build leaves; nil when the grammar sources are missing.
+---@return string?
+local function grammar_time()
+  local source = vim.uv.fs_stat(M.grammar_dir .. "/src/parser.c")
+  return source and tostring(source.mtime.sec)
+end
+
+--- A failed build leaves this file, holding `grammar_time()`: the same grammar
+--- is then not compiled again at every start (see `ensure_parser`). (Not named
+--- `gsql.*`: Neovim loads the first `parser/gsql.*` it finds as the parser.)
+local failed_build = plugin_dir .. "/parser/build-failed"
+
+--- Whether the last build of the grammar as it is now failed.
+---@return boolean
+function M.parser_build_failed()
+  local ok, lines = pcall(vim.fn.readfile, failed_build)
+  return ok and lines[1] ~= nil and lines[1] == grammar_time()
+end
+
 --- Compiles tree-sitter-gsql into `parser/gsql.so` inside this plugin, so
 --- Neovim can load it without nvim-treesitter.
 ---@param on_done? fun(ok: boolean)
@@ -107,6 +127,7 @@ function M.build_parser(on_done)
   run(cmd, nil, function(result)
     local ok = result.code == 0
     if ok then
+      vim.fn.delete(failed_build)
       notify("built " .. parser_dir .. "/gsql.so")
       -- Restart highlighting in open GSQL buffers.
       for _, buf in ipairs(vim.api.nvim_list_bufs()) do
@@ -115,11 +136,13 @@ function M.build_parser(on_done)
         end
       end
     else
+      pcall(vim.fn.writefile, { grammar_time() or "" }, failed_build)
       notify(
         "failed to build the parser with `"
           .. cc
           .. "`:\n"
-          .. (result.stderr or ""),
+          .. (result.stderr or "")
+          .. "\nThis is not tried again by itself until the grammar changes: run :GsqlBuildParser once the compiler works.",
         vim.log.levels.ERROR
       )
     end
@@ -141,7 +164,8 @@ end
 --- Builds the parser when it is missing or older than the grammar (needs a C
 --- compiler and the repository's `tree-sitter-gsql/src`), so that syntax
 --- highlighting works without any manual step. Silent when it cannot build
---- (`:checkhealth gsql` and the first-buffer hint say why).
+--- (`:checkhealth gsql` and the first-buffer hint say why). A build that failed
+--- is not repeated until the grammar changes: this runs at every start.
 ---@param on_done? fun(ok: boolean)
 function M.ensure_parser(on_done)
   if parser_is_current() then
@@ -151,16 +175,27 @@ function M.ensure_parser(on_done)
     return
   end
   if
-    not vim.uv.fs_stat(M.grammar_dir .. "/src/parser.c") or not M.compiler()
+    not vim.uv.fs_stat(M.grammar_dir .. "/src/parser.c")
+    or not M.compiler()
+    or M.parser_build_failed()
   then
-    -- Installed without the grammar sources or without a compiler:
-    -- highlighting then needs the parser from `:TSInstall gsql`.
+    -- Installed without the grammar sources or without a compiler that
+    -- works: highlighting then needs the parser from `:TSInstall gsql`.
     if on_done then
       on_done(false)
     end
     return
   end
   M.build_parser(on_done)
+end
+
+--- Whether Neovim finds and loads a gsql parser (this plugin's or
+--- nvim-treesitter's). `vim.treesitter.language.add` returns nil for a missing
+--- parser since Neovim 0.11; it does not raise an error.
+---@return boolean
+function M.parser_loads()
+  local ok, loaded = pcall(vim.treesitter.language.add, "gsql")
+  return ok and loaded == true
 end
 
 --- Registers the parser with nvim-treesitter (main or master branch), so that
@@ -465,6 +500,34 @@ local function refresh_lsp()
   vim.lsp.enable("gsql_lsp")
 end
 
+--- After an installation: warns when another copy of the server comes first
+--- (the `cmd` of setup(), or one on $PATH; see `resolve_server`), because the
+--- installed one is then not the one that GSQL buffers use.
+---@param dest string  where the server was installed
+local function warn_if_not_used(dest)
+  local used = M.resolve_server()
+  local path = vim.fn.exepath(used.cmd[1])
+  if path == "" then
+    path = used.cmd[1]
+  end
+  if
+    used.origin == "installed"
+    or vim.fs.normalize(path) == vim.fs.normalize(dest)
+  then
+    return
+  end
+  local from_setup = used.origin == "setup"
+  notify(
+    ("this copy is not the one in use: `%s` (%s) comes first. %s"):format(
+      path,
+      from_setup and "the `cmd` given to setup()" or "found on $PATH",
+      from_setup and "Leave `cmd` out to use the installed copy."
+        or ("Update or remove that copy, or pass cmd = { %q } to setup()."):format(dest)
+    ),
+    vim.log.levels.WARN
+  )
+end
+
 --- `install()` that waits for the result, for package manager hooks that end
 --- when the hook returns (lazy.nvim's `build`): the download would otherwise be
 --- cut short when Neovim exits right after, as in `nvim --headless '+Lazy! sync' +qa`.
@@ -623,6 +686,7 @@ function M.install(opts, on_done)
                 dest
               )
             )
+            warn_if_not_used(dest)
             refresh_lsp()
             finish(true)
           end)
@@ -666,15 +730,19 @@ local function first_buffer_checks()
       )
     end
   end
-  if
-    M.config.parser ~= false
-    and not pcall(vim.treesitter.language.add, "gsql")
-    and not M.compiler()
-  then
-    notify(
-      "syntax highlighting needs the tree-sitter parser, and " .. NO_COMPILER,
-      vim.log.levels.WARN
-    )
+  if M.config.parser ~= false and not M.parser_loads() then
+    if not M.compiler() then
+      notify(
+        "syntax highlighting needs the tree-sitter parser, and "
+          .. NO_COMPILER,
+        vim.log.levels.WARN
+      )
+    elseif M.parser_build_failed() then
+      notify(
+        "syntax highlighting needs the tree-sitter parser, and its last build failed. Run :GsqlBuildParser to try again and see why (or `:TSInstall gsql` with nvim-treesitter).",
+        vim.log.levels.WARN
+      )
+    end
   end
 end
 

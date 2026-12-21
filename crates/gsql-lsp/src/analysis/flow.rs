@@ -11,13 +11,9 @@ use crate::util::extend_unique;
 /// Max recursion depth for assignment chains.
 const MAX_DEPTH: usize = 8;
 
-/// Returns all string literals `name` can hold at `at`, or `None` if any
-/// assigned value is unknown, or nothing is assigned.
-pub fn string_values(
-    name: &str,
-    at: Node,
-    source: &str,
-) -> Option<Vec<String>> {
+/// The query that `at` is in (the outermost node above it when it is in
+/// none): where the values assigned to a name are searched.
+pub fn scope_of(at: Node) -> Node {
     let mut scope = at;
     for ancestor in syntax::ancestors(at) {
         scope = ancestor;
@@ -30,17 +26,32 @@ pub fn string_values(
             break;
         }
     }
+    scope
+}
 
+/// The string literals a name can hold, by name.
+pub type StringValues = HashMap<String, Vec<String>>;
+
+/// The string literals that each name assigned in `scope` (see [`scope_of`])
+/// can hold. A name is left out when one of its values is unknown, or when
+/// it holds no string. All names at once: `scope` is searched one time.
+pub fn string_values(scope: Node, source: &str) -> StringValues {
     let values = Values::new(source, scope);
-    let mut found = Vec::new();
-    values.of_name(name, 0, &mut found)?;
-
-    (!found.is_empty()).then(|| {
-        found
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
-    })
+    values
+        .assignments
+        .keys()
+        .filter_map(|&name| {
+            let mut found = Vec::new();
+            values.of_name(name, 0, &mut found)?;
+            (!found.is_empty()).then(|| {
+                let held = found
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                (name.to_string(), held)
+            })
+        })
+        .collect()
 }
 
 struct Values<'a, 't> {

@@ -1,7 +1,7 @@
 //! Language-reference rules the grammar does not enforce.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use tree_sitter::Node;
@@ -552,43 +552,53 @@ impl<'s> Checker<'s, '_> {
             }
             _ => {}
         });
-        // The accumulator a write targets is not a read.
-        let targets: Vec<(usize, usize)> = writes
-            .iter()
-            .filter_map(|w| w.child_by_field_id(field::LEFT))
-            .filter_map(|left| {
-                self.accumulator_key(left)
-                    .map(|_| accumulator_target(left))
-            })
-            .map(|t| (t.start_byte(), t.end_byte()))
-            .collect();
-        let mut reported = Vec::new();
+        // The writes to an accumulator, each with the accumulator's key. The
+        // accumulator a write targets is not a read.
+        let mut targets: HashSet<(usize, usize)> = HashSet::new();
+        let mut keyed = Vec::new();
         for write in writes {
-            let Some(key) = write
-                .child_by_field_id(field::LEFT)
-                .and_then(|l| self.accumulator_key(l))
-            else {
+            let Some(left) = write.child_by_field_id(field::LEFT) else {
                 continue;
             };
+            let Some(key) = self.accumulator_key(left) else {
+                continue;
+            };
+            let target = accumulator_target(left);
+            targets.insert((target.start_byte(), target.end_byte()));
+            keyed.push((write, key));
+        }
+        // The reads of each accumulator, in order. (By key, and worked out once:
+        // comparing every write with every read took seconds in a long clause.)
+        let mut reads_of: HashMap<String, Vec<Node>> = HashMap::new();
+        for read in reads {
+            if targets.contains(&(read.start_byte(), read.end_byte()))
+                || self.is_mutated(read)
+            {
+                continue;
+            }
+            if let Some(key) = self.accumulator_key(read) {
+                reads_of.entry(key).or_default().push(read);
+            }
+        }
+        let mut reported = HashSet::new();
+        for (write, key) in keyed {
             // Later reads in the same block (not another IF branch).
             let Some(scope) = write.parent().filter(|p| {
                 matches!(p.kind_id(), kind::BLOCK | kind::ACCUM_CLAUSE)
             }) else {
                 continue;
             };
-            for read in &reads {
+            let Some(reads) = reads_of.get(&key) else {
+                continue;
+            };
+            for read in reads {
                 let span = (read.start_byte(), read.end_byte());
                 if read.start_byte() < write.end_byte()
                     || read.end_byte() > scope.end_byte()
-                    || targets.contains(&span)
-                    || reported.contains(&span)
-                    || self.is_mutated(*read)
-                    || self.accumulator_key(*read).as_deref()
-                        != Some(key.as_str())
+                    || !reported.insert(span)
                 {
                     continue;
                 }
-                reported.push(span);
                 let message = format!(
                     "`{}` is read in the same ACCUM clause that updates it; the read sees the value from before the clause, not the running total (read it in POST-ACCUM)",
                     self.text(*read)
@@ -4830,6 +4840,36 @@ mod tests {
         ] {
             assert!(count(ok).is_empty(), "{ok}");
         }
+    }
+
+    /// (Every write was once compared with every read, and each pair looked up
+    /// in the list of all write targets: a long clause took seconds.)
+    #[test]
+    fn a_long_accum_clause_is_checked_quickly() {
+        let mut clause = String::new();
+        for i in 0..750 {
+            clause.push_str(&format!("s.@c += {i}, @@n += t.x,\n    "));
+        }
+        clause.push_str("@@last += s.@c + @@n");
+        let text = format!(
+            "CREATE QUERY q() {{\n  SumAccum<INT> @c;\n  SumAccum<INT> @@n;\n  SumAccum<INT> @@last;\n  S = {{P.*}};\n  R = SELECT s FROM S:s -(E:e)- P:t ACCUM\n    {clause};\n  PRINT R;\n}}\n"
+        );
+        let fixture = Fixture::new(&text);
+        let start = std::time::Instant::now();
+        let found: Vec<String> =
+            crate::features::diagnostics::diagnostics(&fixture.snapshot())
+                .into_iter()
+                .filter(|d| {
+                    d.code.as_deref() == Some("accumulator-read-after-write")
+                })
+                .map(|d| d.message)
+                .collect();
+        let elapsed = start.elapsed();
+        // The two reads in the last statement, each reported once.
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].starts_with("`s.@c` is read"), "{found:?}");
+        assert!(found[1].starts_with("`@@n` is read"), "{found:?}");
+        assert!(elapsed.as_secs_f64() < 3.0, "took {elapsed:?}");
     }
 
     #[test]

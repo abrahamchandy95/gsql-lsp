@@ -856,6 +856,27 @@ mod tests {
         )
     }
 
+    /// (A declaration whose name is missing declares nothing: see `symbols`.)
+    #[test]
+    fn a_declaration_without_a_name_is_not_indexed() {
+        let file = index(
+            "file:///w/t.gsql",
+            "TYPEDEF TUPLE<INT a, INT b> ;\nCREATE VERTEX Person (PRIMARY_ID id STRING)\n",
+        );
+        let names: Vec<(&str, Option<&str>)> = file
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.owner.as_deref()))
+            .collect();
+        assert!(names.contains(&("Person", None)), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|(name, owner)| !name.is_empty() && *owner != Some("")),
+            "{names:?}"
+        );
+    }
+
     #[test]
     fn indexing_lasts_until_every_scan_has_finished() {
         let mut workspace = Workspace::default();

@@ -46,7 +46,9 @@ pub fn lsp_kind(kind: SymbolKind) -> u8 {
 }
 
 fn in_outline(symbol: &Symbol) -> bool {
-    !symbol.copied
+    // (An entry must have a name: an editor drops the whole outline otherwise.)
+    symbol.is_named()
+        && !symbol.copied
         && !matches!(
             symbol.kind,
             SymbolKind::Alias
@@ -404,6 +406,36 @@ mod tests {
                 .all(|s| s.location.uri == "file:///a.gsql")
         );
         assert_eq!(flat[0].kind, symbol_kind::CLASS);
+    }
+
+    /// Declarations whose name is missing, as the parser reads a stray `END;`:
+    /// an entry of the outline must have a name.
+    const NAMELESS: [&str; 5] = [
+        "IF x > 1 THEN\n    PRINT x;\n  END;\n  END;",
+        "SumAccum<INT> ;",
+        "INT ;",
+        "TYPEDEF TUPLE<INT a, INT b> ;",
+        "ListAccum<INT> @@l;\n  FOREACH  IN @@l DO PRINT x; END;",
+    ];
+
+    #[test]
+    fn a_declaration_without_a_name_is_not_in_the_outline() {
+        for body in NAMELESS {
+            let fixture = Fixture::new(&format!(
+                "CREATE QUERY q(INT x) {{\n  {body}\n  PRINT x;\n}}\n"
+            ));
+            let outline = document_symbols(&fixture.snapshot());
+            let names: Vec<String> = flatten("file:///a.gsql", &outline)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            assert_eq!(
+                names.first().map(String::as_str),
+                Some("q"),
+                "{body}"
+            );
+            assert!(names.iter().all(|n| !n.is_empty()), "{body}: {names:?}");
+        }
     }
 
     #[test]

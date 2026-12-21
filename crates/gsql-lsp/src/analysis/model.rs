@@ -366,10 +366,19 @@ impl Symbol {
         self.kind == SymbolKind::FilenameVariable && self.owner.is_some()
     }
 
+    /// Whether the declaration has a name, and so has the type that owns it
+    /// (of an attribute or a tuple field). To get past an error the parser
+    /// makes up declarations without one (a stray `END;` reads as a type with
+    /// a missing name): they declare nothing.
+    pub fn is_named(&self) -> bool {
+        !self.name.is_empty() && self.owner.as_deref() != Some("")
+    }
+
     /// Shared with the workspace: a file-level exported kind or a job file variable.
     pub fn is_exported(&self) -> bool {
-        (self.scope == FILE_SCOPE && self.kind.is_exported())
-            || self.is_job_file()
+        self.is_named()
+            && ((self.scope == FILE_SCOPE && self.kind.is_exported())
+                || self.is_job_file())
     }
 }
 

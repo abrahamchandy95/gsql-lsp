@@ -4487,6 +4487,7 @@ impl Builder<'_> {
                     .iter()
                     .filter(|s| {
                         s.kind == accumulator_kind
+                            && s.is_named()
                             && s.span.start >= header
                             && s.span.start < self.offset
                     })
@@ -4984,6 +4985,29 @@ mod tests {
                 .collect();
         found.sort();
         found
+    }
+
+    /// A declaration whose name is missing (as the parser reads a stray `END;`)
+    /// declares nothing: an item must have a label.
+    #[test]
+    fn a_declaration_without_a_name_is_not_offered() {
+        for body in [
+            "IF x > 1 THEN\n    PRINT x;\n  END;\n  END;",
+            "SumAccum<INT> ;",
+            "INT ;",
+            "TYPEDEF TUPLE<INT a, INT b> ;",
+            "ListAccum<INT> @@l;\n  FOREACH  IN @@l DO PRINT x; END;",
+        ] {
+            for cursor_line in ["|", "PRINT |;", "@@|", "x = |;"] {
+                let found = labels(&format!(
+                    "CREATE QUERY q(INT x) {{\n  {body}\n  {cursor_line}\n}}\n"
+                ));
+                assert!(
+                    found.iter().all(|l| !l.trim().is_empty()),
+                    "{body} / {cursor_line}: {found:?}"
+                );
+            }
+        }
     }
 
     #[test]
