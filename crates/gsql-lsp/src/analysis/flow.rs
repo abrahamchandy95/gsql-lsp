@@ -32,10 +32,20 @@ pub fn scope_of(at: Node) -> Node {
 /// The string literals a name can hold, by name.
 pub type StringValues = HashMap<String, Vec<String>>;
 
+#[cfg(test)]
+thread_local! {
+    /// How many scopes `string_values` has searched on this thread, for the
+    /// tests of its callers: one search answers for every name.
+    pub(crate) static SCOPES_SEARCHED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The string literals that each name assigned in `scope` (see [`scope_of`])
 /// can hold. A name is left out when one of its values is unknown, or when
 /// it holds no string. All names at once: `scope` is searched one time.
 pub fn string_values(scope: Node, source: &str) -> StringValues {
+    #[cfg(test)]
+    SCOPES_SEARCHED.set(SCOPES_SEARCHED.get() + 1);
     let values = Values::new(source, scope);
     values
         .assignments

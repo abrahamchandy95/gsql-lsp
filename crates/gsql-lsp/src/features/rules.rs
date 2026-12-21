@@ -592,6 +592,9 @@ impl<'s> Checker<'s, '_> {
                 continue;
             };
             for read in reads {
+                if cfg!(test) {
+                    READS_COMPARED.set(READS_COMPARED.get() + 1);
+                }
                 let span = (read.start_byte(), read.end_byte());
                 if read.start_byte() < write.end_byte()
                     || read.end_byte() > scope.end_byte()
@@ -3546,6 +3549,15 @@ fn unparenthesized(node: Node) -> Node {
     node
 }
 
+thread_local! {
+    /// How many times `Checker::read_after_write` has compared a write with
+    /// a read on this thread. Counted in the tests only, and with `cfg!`:
+    /// tests/diagnostic_docs.rs takes the first `cfg(test)` attribute of a
+    /// file in this folder for the start of its tests.
+    static READS_COMPARED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The accumulator a subscript is on (`@@m[k]`, `t.@m[k]`).
 fn accumulator_target(node: Node) -> Node {
     match node.kind_id() {
@@ -4846,8 +4858,9 @@ mod tests {
     /// in the list of all write targets: a long clause took seconds.)
     #[test]
     fn a_long_accum_clause_is_checked_quickly() {
+        const UPDATES: usize = 750;
         let mut clause = String::new();
-        for i in 0..750 {
+        for i in 0..UPDATES {
             clause.push_str(&format!("s.@c += {i}, @@n += t.x,\n    "));
         }
         clause.push_str("@@last += s.@c + @@n");
@@ -4855,7 +4868,7 @@ mod tests {
             "CREATE QUERY q() {{\n  SumAccum<INT> @c;\n  SumAccum<INT> @@n;\n  SumAccum<INT> @@last;\n  S = {{P.*}};\n  R = SELECT s FROM S:s -(E:e)- P:t ACCUM\n    {clause};\n  PRINT R;\n}}\n"
         );
         let fixture = Fixture::new(&text);
-        let start = std::time::Instant::now();
+        let compared = super::READS_COMPARED.get();
         let found: Vec<String> =
             crate::features::diagnostics::diagnostics(&fixture.snapshot())
                 .into_iter()
@@ -4864,12 +4877,14 @@ mod tests {
                 })
                 .map(|d| d.message)
                 .collect();
-        let elapsed = start.elapsed();
+        let compared = super::READS_COMPARED.get() - compared;
         // The two reads in the last statement, each reported once.
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].starts_with("`s.@c` is read"), "{found:?}");
         assert!(found[1].starts_with("`@@n` is read"), "{found:?}");
-        assert!(elapsed.as_secs_f64() < 3.0, "took {elapsed:?}");
+        // Each write with the one read of its accumulator. (Counted, not
+        // timed: how long it takes depends on the machine.)
+        assert_eq!(compared, 2 * UPDATES);
     }
 
     #[test]

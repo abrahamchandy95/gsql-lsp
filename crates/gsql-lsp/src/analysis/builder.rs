@@ -2786,16 +2786,17 @@ mod tests {
             ));
         }
         text.push_str("  PRINT R0;\n}\n");
-        let start = std::time::Instant::now();
+        let searched = flow::SCOPES_SEARCHED.get();
         let (_, analysis) = Analysis::parse(&text);
-        let elapsed = start.elapsed();
+        let searched = flow::SCOPES_SEARCHED.get() - searched;
         for alias in ["e0", "e999"] {
             assert_eq!(
                 alias_type(&analysis, alias),
                 Ty::Edge(vec!["follows".into()])
             );
         }
-        assert!(elapsed.as_secs_f64() < 3.0, "took {elapsed:?}");
+        // (Counted, not timed: how long it takes depends on the machine.)
+        assert_eq!(searched, 1);
     }
 
     #[test]

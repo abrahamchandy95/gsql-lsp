@@ -2198,6 +2198,15 @@ struct UnclosedLists<'tree> {
 /// Nodes with more children than this are searched by bisection.
 const WIDE_NODE: u32 = 32;
 
+thread_local! {
+    /// How many times `UnclosedLists` has listed the children of a wide node
+    /// on this thread. Counted in the tests only, and with `cfg!`:
+    /// tests/diagnostic_docs.rs takes the first `cfg(test)` attribute of a
+    /// file in this folder for the start of its tests.
+    static WIDE_NODES_LISTED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 impl<'tree> UnclosedLists<'tree> {
     /// Finds the nodes that have a missing token among their children, in
     /// one walk.
@@ -2244,6 +2253,10 @@ impl<'tree> UnclosedLists<'tree> {
                     .borrow_mut()
                     .entry(node.id())
                     .or_insert_with(|| {
+                        if cfg!(test) {
+                            WIDE_NODES_LISTED
+                                .set(WIDE_NODES_LISTED.get() + 1);
+                        }
                         let mut cursor = node.walk();
                         Rc::new(node.children(&mut cursor).collect())
                     }),
@@ -2980,14 +2993,25 @@ mod tests {
         }
         text.push_str("}\n");
         let fixture = Fixture::new(&text);
-        let start = std::time::Instant::now();
-        let all = diagnostics(&fixture.snapshot());
+        let snapshot = fixture.snapshot();
+        let listed = WIDE_NODES_LISTED.get();
+        let all = diagnostics(&snapshot);
+        let listed = WIDE_NODES_LISTED.get() - listed;
         assert!(!all.is_empty());
-        assert!(
-            start.elapsed().as_secs_f64() < 3.0,
-            "took {:?}",
-            start.elapsed()
-        );
+        // What this is about: one node with thousands of children, and
+        // thousands of references below it.
+        let mut wide = Vec::new();
+        crate::syntax::walk(snapshot.root(), |node| {
+            if node.child_count() > WIDE_NODE {
+                wide.push(node.child_count());
+            }
+        });
+        assert_eq!(wide.len(), 1, "{wide:?}");
+        assert!(wide[0] > 1000, "{wide:?}");
+        assert!(snapshot.analysis.unresolved_uses().count() > 1000);
+        // Its children were listed once, not again for each reference.
+        // (Counted, not timed: how long it takes depends on the machine.)
+        assert_eq!(listed, 1);
     }
 
     fn codes_and_messages(text: &str) -> Vec<(String, String)> {
