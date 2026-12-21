@@ -1,5 +1,7 @@
 //! Semantic tokens: resolved identifiers, plus (optionally) lexical tokens.
 
+use std::hash::{Hash, Hasher};
+
 use crate::analysis::{Reference, Role, SymbolKind};
 use crate::features::Snapshot;
 use crate::features::resolve::{self, Target};
@@ -57,7 +59,7 @@ mod modifier {
     pub const MODIFICATION: u32 = 1 << 4;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Token {
     span: Span,
     kind: u32,
@@ -292,6 +294,27 @@ pub fn semantic_tokens(
 ) -> Vec<u32> {
     let tokens = collect(snapshot);
     encode(snapshot, &tokens, range)
+}
+
+/// `semantic_tokens`, and a hash of all the document's tokens (whatever the
+/// range): while the text and this hash stay the same, so does the answer.
+pub fn semantic_tokens_and_hash(
+    snapshot: &Snapshot,
+    range: Option<Range>,
+) -> (Vec<u32>, u64) {
+    let tokens = collect(snapshot);
+    (encode(snapshot, &tokens, range), hash_of(&tokens))
+}
+
+/// The hash that `semantic_tokens_and_hash` would return now.
+pub fn tokens_hash(snapshot: &Snapshot) -> u64 {
+    hash_of(&collect(snapshot))
+}
+
+fn hash_of(tokens: &[Token]) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    tokens.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]

@@ -16,6 +16,8 @@ struct Client {
     next_id: i64,
     /// The diagnostics last published for each document.
     published: HashMap<String, Vec<Value>>,
+    /// How many times the server asked for semantic tokens to be requested again.
+    token_refreshes: usize,
 }
 
 fn read_message(reader: &mut BufReader<ChildStdout>) -> Option<Value> {
@@ -87,6 +89,7 @@ impl Client {
             messages,
             next_id: 1,
             published: HashMap::new(),
+            token_refreshes: 0,
         };
         let root_uri = gsql_lsp::uri::from_path(root);
         let result = client.request(
@@ -123,15 +126,24 @@ impl Client {
         if let Some((uri, diagnostics)) = published_diagnostics(&message) {
             self.published.insert(uri, diagnostics);
         }
+        if message["method"] == "workspace/semanticTokens/refresh" {
+            self.token_refreshes += 1;
+        }
         message
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Value {
+    /// Sends a request without waiting for its response.
+    fn post(&mut self, method: &str, params: Value) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
         self.send(
             json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
         );
+        id
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.post(method, params);
         loop {
             let message = self.receive();
             if message["id"] == json!(id) && message.get("method").is_none() {
@@ -169,6 +181,25 @@ impl Client {
             .iter()
             .filter_map(|d| d["code"].as_str().map(String::from))
             .collect()
+    }
+
+    /// The semantic tokens of `uri`, as the server sends them.
+    fn tokens(&mut self, uri: &str) -> Vec<Value> {
+        let tokens = self.request(
+            "textDocument/semanticTokens/full",
+            json!({ "textDocument": { "uri": uri } }),
+        );
+        tokens["data"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// How many times the server has asked for the semantic tokens to be requested
+    /// again, once it has handled everything sent.
+    fn token_refreshes(&mut self) -> usize {
+        self.request("workspace/symbol", json!({ "query": "" }));
+        self.token_refreshes
     }
 
     /// Waits until the server has indexed the workspace folders it was last given.
@@ -1124,4 +1155,136 @@ fn closing_a_file_of_a_nested_marked_project_keeps_the_outer_one_whole() {
     );
     assert_eq!(codes, Vec::<String>::new());
     client.shutdown();
+}
+
+/// A client that the server may ask to request the semantic tokens again.
+fn refreshing_client(root: &Path) -> Client {
+    Client::start_with(
+        root,
+        json!({
+            "workspace": { "semanticTokens": { "refreshSupport": true } },
+            "general": { "positionEncodings": ["utf-16"] },
+        }),
+    )
+}
+
+fn set_lexical_tokens(client: &mut Client, lexical: bool) {
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "gsql": { "semanticTokens": { "lexical": lexical } } } }),
+    );
+}
+
+fn replace_text(client: &mut Client, uri: &str, version: i32, text: &str) {
+    client.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": uri, "version": version },
+            "contentChanges": [{ "text": text }],
+        }),
+    );
+}
+
+/// A client has no tokens of a document it just opened. Asked to request them
+/// again, an editor drops the request it has just sent and waits before sending
+/// the next: the document stays without colors meanwhile.
+#[test]
+fn opening_a_document_asks_for_no_token_refresh() {
+    let root = temp_workspace(
+        "refresh-open",
+        &[("schema.gsql", SCHEMA), ("query.gsql", QUERY)],
+    );
+    let mut client = refreshing_client(&root);
+    let uri = gsql_lsp::uri::from_path(&root.join("query.gsql"));
+    client.open(&uri, QUERY);
+    // As an editor does: at once, while the workspace is still being indexed.
+    client.post(
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": uri } }),
+    );
+    client.indexed();
+    assert_eq!(client.token_refreshes(), 0);
+    // The index changed nothing in them.
+    assert!(!client.tokens(&uri).is_empty());
+    assert_eq!(client.token_refreshes(), 0);
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The server asks for the tokens to be requested again only when those it sent
+/// are out of date, and once: the client then asks for every document again.
+#[test]
+fn a_token_refresh_is_asked_for_once_when_the_tokens_sent_change() {
+    let root = temp_workspace("refresh-changed", &[]);
+    let mut client = refreshing_client(&root);
+    client.indexed();
+    let uri = gsql_lsp::uri::from_path(&root.join("query.gsql"));
+    client.open(&uri, QUERY);
+    // No tokens were sent yet.
+    set_lexical_tokens(&mut client, true);
+    assert_eq!(client.token_refreshes(), 0);
+    let lexical = client.tokens(&uri);
+    // The same setting again: the tokens are as sent.
+    set_lexical_tokens(&mut client, true);
+    assert_eq!(client.token_refreshes(), 0);
+    set_lexical_tokens(&mut client, false);
+    assert_eq!(client.token_refreshes(), 1);
+    // The client has not asked again yet: it knows that it has to.
+    set_lexical_tokens(&mut client, true);
+    set_lexical_tokens(&mut client, false);
+    assert_eq!(client.token_refreshes(), 1);
+    let plain = client.tokens(&uri);
+    assert!(plain.len() < lexical.len(), "{plain:?}");
+    set_lexical_tokens(&mut client, true);
+    assert_eq!(client.token_refreshes(), 2);
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A name in a graph's type list is an edge type only while the schema declares
+/// that edge: removing the edge in one file recolors the other.
+#[test]
+fn a_change_that_recolors_another_document_asks_for_a_token_refresh() {
+    const TYPES: &str = concat!(
+        "CREATE VERTEX Person (PRIMARY_ID id STRING)\n",
+        "CREATE UNDIRECTED EDGE Friendship (FROM Person, TO Person)\n",
+    );
+    const GRAPH: &str = "CREATE GRAPH Social (Person, Friendship)\n";
+    let root = temp_workspace("refresh-recolor", &[]);
+    let mut client = refreshing_client(&root);
+    client.indexed();
+    let types = gsql_lsp::uri::from_path(&root.join("types.gsql"));
+    let graph = gsql_lsp::uri::from_path(&root.join("graph.gsql"));
+    client.open(&types, TYPES);
+    client.open(&graph, GRAPH);
+    let sent = client.tokens(&graph);
+    assert_eq!(client.token_refreshes(), 0);
+    // A new attribute is a new declaration, and no token of the graph changes.
+    let with_attribute = TYPES.replace("id STRING", "id STRING, name STRING");
+    replace_text(&mut client, &types, 2, &with_attribute);
+    assert_eq!(client.token_refreshes(), 0);
+    assert_eq!(client.tokens(&graph), sent);
+    let without_edge = TYPES.replace("Friendship", "Knows");
+    replace_text(&mut client, &types, 3, &without_edge);
+    assert_eq!(client.token_refreshes(), 1);
+    assert_ne!(client.tokens(&graph), sent);
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An editor asks by itself for the tokens of a text it changed.
+#[test]
+fn editing_a_document_asks_for_no_refresh_of_its_own_tokens() {
+    let root = temp_workspace("refresh-own-edit", &[]);
+    let mut client = refreshing_client(&root);
+    client.indexed();
+    let uri = gsql_lsp::uri::from_path(&root.join("query.gsql"));
+    client.open(&uri, QUERY);
+    let sent = client.tokens(&uri);
+    // Another name for the query: its declaration changes, and its tokens.
+    replace_text(&mut client, &uri, 2, &QUERY.replace("q()", "renamed()"));
+    assert_eq!(client.token_refreshes(), 0);
+    assert_ne!(client.tokens(&uri), sent);
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
 }

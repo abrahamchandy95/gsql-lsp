@@ -35,6 +35,10 @@ struct OpenDocument {
     analysis: Analysis,
     /// The diagnostics last published, with the document version they are for.
     diagnostics: Option<(i32, Vec<Diagnostic>)>,
+    /// A hash of the semantic tokens the client has for the text as it is now:
+    /// those last sent, unless the text changed since or the client was asked
+    /// to request them again.
+    tokens_sent: Option<u64>,
     /// The loose project folder last indexed for the document.
     loose_dir: Option<PathBuf>,
 }
@@ -449,6 +453,7 @@ impl<W: Write> Server<W> {
                         document,
                         analysis: Analysis::default(),
                         diagnostics: None,
+                        tokens_sent: None,
                         loose_dir: None,
                     },
                 );
@@ -470,6 +475,8 @@ impl<W: Write> Server<W> {
                     self.encoding,
                     &mut self.parser,
                 );
+                // The client asks for the tokens of the new text by itself.
+                open.tokens_sent = None;
                 push_unique(&mut self.changed, uri);
             }
             "textDocument/didClose" => {
@@ -840,12 +847,54 @@ impl<W: Write> Server<W> {
         if self.documents.is_empty() {
             return;
         }
-        if self.refresh_semantic_tokens {
+        if self.refresh_semantic_tokens && self.tokens_out_of_date() {
+            // The client asks for the tokens of every document again.
+            for open in self.documents.values_mut() {
+                open.tokens_sent = None;
+            }
             self.request("workspace/semanticTokens/refresh", Value::Null);
         }
         if self.refresh_inlay_hints {
             self.request("workspace/inlayHint/refresh", Value::Null);
         }
+    }
+
+    /// Whether the client has semantic tokens of an open document that the
+    /// server would no longer send. Only then is it asked to request them
+    /// again: an editor that is asked drops the tokens it has and the requests
+    /// under way, and may wait before it sends the next, so a document that
+    /// was just opened would stay without colors meanwhile.
+    fn tokens_out_of_date(&self) -> bool {
+        self.documents.iter().any(|(uri, open)| {
+            let Some(sent) = open.tokens_sent else {
+                return false;
+            };
+            let Ok(snapshot) = self.snapshot(uri) else {
+                return false;
+            };
+            // (A panic must not take the server down; the request then fails.)
+            catch_unwind(AssertUnwindSafe(|| {
+                features::semantic_tokens::tokens_hash(&snapshot)
+            }))
+            .map_or(true, |now| now != sent)
+        })
+    }
+
+    /// The semantic tokens of a document, remembered as sent to the client.
+    fn semantic_tokens(
+        &mut self,
+        uri: &str,
+        range: Option<Range>,
+    ) -> Result<Vec<u32>, RequestError> {
+        let (data, hash) =
+            features::semantic_tokens::semantic_tokens_and_hash(
+                &self.snapshot(uri)?,
+                range,
+            );
+        if let Some(open) = self.documents.get_mut(uri) {
+            open.tokens_sent = Some(hash);
+        }
+        Ok(data)
     }
 
     fn publish(&mut self, uri: &str) {
@@ -1091,18 +1140,14 @@ impl<W: Write> Server<W> {
             }
             "textDocument/semanticTokens/full" => {
                 let p: TextDocumentParams = parse(params)?;
-                let data = semantic_tokens::semantic_tokens(
-                    &self.snapshot(&p.text_document.uri)?,
-                    None,
-                );
+                let data =
+                    self.semantic_tokens(&p.text_document.uri, None)?;
                 to_value(SemanticTokens { data })
             }
             "textDocument/semanticTokens/range" => {
                 let p: RangeParams = parse(params)?;
-                let data = semantic_tokens::semantic_tokens(
-                    &self.snapshot(&p.text_document.uri)?,
-                    Some(p.range),
-                );
+                let data = self
+                    .semantic_tokens(&p.text_document.uri, Some(p.range))?;
                 to_value(SemanticTokens { data })
             }
             "textDocument/codeAction" => {
