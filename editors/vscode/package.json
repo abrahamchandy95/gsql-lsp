@@ -2,7 +2,7 @@
   "name": "gsql-lsp",
   "displayName": "GSQL (TigerGraph)",
   "description": "TigerGraph GSQL support: syntax highlighting, diagnostics, completion, hover, navigation and formatting through gsql-lsp.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "publisher": "abrahamchandy95",
   "license": "MIT",
   "icon": "icon.png",
