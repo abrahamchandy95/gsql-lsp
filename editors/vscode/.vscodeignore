@@ -4,3 +4,4 @@ test/**
 node_modules/**/test/**
 tsconfig.json
 **/*.map
+icon.svg
